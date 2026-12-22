@@ -64,6 +64,9 @@ ComputerSettingsDialog::ComputerSettingsDialog(QWidget *parent, Computer *comput
   ui->chkFixScrollLock->setChecked(m_computer->fix(ScrollLock));
   ui->chkFixXTest->setChecked(m_computer->fix(XTest));
 
+  ui->lineEnterCommand->setText(m_computer->enterCommand());
+  ui->lineExitCommand->setText(m_computer->exitCommand());
+
   connect(ui->buttonBox, &QDialogButtonBox::accepted, this, &ComputerSettingsDialog::accept);
   connect(ui->buttonBox, &QDialogButtonBox::rejected, this, &ComputerSettingsDialog::reject);
   connect(ui->btnAddAlias, &QPushButton::clicked, this, &ComputerSettingsDialog::addAlias);
@@ -121,6 +124,9 @@ void ComputerSettingsDialog::accept()
   m_computer->setFix(NumLock, ui->chkFixNumLock->isChecked());
   m_computer->setFix(ScrollLock, ui->chkFixScrollLock->isChecked());
   m_computer->setFix(XTest, ui->chkFixXTest->isChecked());
+
+  m_computer->setEnterCommand(ui->lineEnterCommand->text());
+  m_computer->setExitCommand(ui->lineExitCommand->text());
 
   Settings::setValue(Settings::Computer::WeakX11Focus.arg(m_computer->name()), ui->chkWeakX11Focus->isChecked());
 

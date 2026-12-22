@@ -32,13 +32,15 @@ class Computer : public ComputerConfig
   friend QDataStream &operator<<(QDataStream &outStream, const Computer &computer)
   {
     return outStream << computer.name() << computer.switchCornerSize() << computer.aliases() << computer.modifiers()
-                     << computer.switchCorners() << computer.fixes() << computer.isServer();
+                     << computer.switchCorners() << computer.fixes() << computer.isServer() << computer.enterCommand()
+                     << computer.exitCommand();
   }
 
   friend QDataStream &operator>>(QDataStream &inStream, Computer &computer)
   {
     return inStream >> computer.m_Name >> computer.m_SwitchCornerSize >> computer.m_Aliases >> computer.m_Modifiers >>
-           computer.m_SwitchCorners >> computer.m_Fixes >> computer.m_isServer;
+           computer.m_SwitchCorners >> computer.m_Fixes >> computer.m_isServer >> computer.m_EnterCommand >>
+           computer.m_ExitCommand;
   }
 
 public:
@@ -55,6 +57,14 @@ public:
   [[nodiscard]] const QStringList &aliases() const
   {
     return m_Aliases;
+  }
+  [[nodiscard]] const QString &enterCommand() const
+  {
+    return m_EnterCommand;
+  }
+  [[nodiscard]] const QString &exitCommand() const
+  {
+    return m_ExitCommand;
   }
 
   [[nodiscard]] bool isNull() const
@@ -102,6 +112,14 @@ public:
   void setName(const QString &name)
   {
     m_Name = name;
+  }
+  void setEnterCommand(const QString &command)
+  {
+    m_EnterCommand = command.trimmed();
+  }
+  void setExitCommand(const QString &command)
+  {
+    m_ExitCommand = command.trimmed();
   }
   [[nodiscard]] bool isServer() const
   {
@@ -160,6 +178,8 @@ private:
   QPixmap m_Pixmap = QIcon::fromTheme("video-display").pixmap(QSize(96, 96));
   QString m_Name = {};
   QStringList m_Aliases = {};
+  QString m_EnterCommand = {};
+  QString m_ExitCommand = {};
   QList<int> m_Modifiers = {0, 1, 2, 3, 4, 5, 6};
   QList<bool> m_SwitchCorners = {false, false, false, false};
   int m_SwitchCornerSize = 0;

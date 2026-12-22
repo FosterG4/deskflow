@@ -70,12 +70,13 @@ enterCommand=sh -c 'ddcutil setvcp 60 0x11'
 exitCommand=niri msg output DP-2 on
 ```
 
-Add `enterCommand` / `exitCommand` to the `[computer_<name>]` sections of
-`Deskflow.conf` (the GUI does not offer an editor for these two keys yet).
-Commands are split like `QProcess::splitCommand()` and started detached, so no
-shell is involved — use `sh -c "…"` for pipes or redirection. Empty values are
-ignored. For leaving/entering the primary computer there are also the upstream
-`core/enterCommand` and `core/exitCommand` hooks.
+In the GUI: **Server Configuration** → double-click the computer → **Commands**
+→ *Run on enter* / *Run on exit*. The same values live in the
+`[computer_<name>]` sections of `Deskflow.conf` as `enterCommand` /
+`exitCommand`. Commands are split like `QProcess::splitCommand()` and started
+detached, so no shell is involved — use `sh -c "…"` for pipes or redirection.
+Empty values are ignored. For leaving/entering the primary computer there are
+also the upstream `core/enterCommand` and `core/exitCommand` hooks.
 
 ### Shared (KVM-switched) monitor and hidden outputs
 

@@ -620,6 +620,58 @@
         </widget>
        </item>
        <item>
+        <widget class="QGroupBox" name="groupCommands">
+         <property name="toolTip">
+          <string>Optional commands run on the server right after switching to or away from this computer. The command line is split and started detached; use sh -c &quot;...&quot; for pipes or redirection.</string>
+         </property>
+         <property name="title">
+          <string>Commands</string>
+         </property>
+         <layout class="QVBoxLayout" name="verticalLayoutCommands">
+          <item>
+           <widget class="QLabel" name="lblEnterCommand">
+            <property name="text">
+             <string>Run on enter</string>
+            </property>
+            <property name="buddy">
+             <cstring>lineEnterCommand</cstring>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="lineEnterCommand">
+            <property name="placeholderText">
+             <string>Command to run on the server when entering this computer</string>
+            </property>
+            <property name="clearButtonEnabled">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="lblExitCommand">
+            <property name="text">
+             <string>Run on exit</string>
+            </property>
+            <property name="buddy">
+             <cstring>lineExitCommand</cstring>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLineEdit" name="lineExitCommand">
+            <property name="placeholderText">
+             <string>Command to run on the server when leaving this computer</string>
+            </property>
+            <property name="clearButtonEnabled">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
         <widget class="QGroupBox" name="groupAliases">
          <property name="sizePolicy">
           <sizepolicy hsizetype="Preferred" vsizetype="Expanding">
@@ -769,6 +821,8 @@
   <tabstop>chkFixCapsLock</tabstop>
   <tabstop>chkFixNumLock</tabstop>
   <tabstop>chkFixXTest</tabstop>
+  <tabstop>lineEnterCommand</tabstop>
+  <tabstop>lineExitCommand</tabstop>
   <tabstop>lineAddAlias</tabstop>
   <tabstop>btnAddAlias</tabstop>
   <tabstop>listAliases</tabstop>

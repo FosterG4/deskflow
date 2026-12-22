@@ -59,6 +59,48 @@ only affects server mode; clients still use the `RemoteDesktop` portal.
   (middle-click) is not shared. All clipboard pipe I/O is non-blocking and polled by the
   event loop, so copying or pasting cannot stall input forwarding.
 
+### Per-computer switch commands
+
+Each computer can run a command on the server machine when the cursor enters or
+leaves it (fired right after the switch; not for screensaver jumps):
+
+```ini
+[computer_WorkPC]
+enterCommand=sh -c 'ddcutil setvcp 60 0x11'
+exitCommand=niri msg output DP-2 on
+```
+
+Add `enterCommand` / `exitCommand` to the `[computer_<name>]` sections of
+`Deskflow.conf` (the GUI does not offer an editor for these two keys yet).
+Commands are split like `QProcess::splitCommand()` and started detached, so no
+shell is involved — use `sh -c "…"` for pipes or redirection. Empty values are
+ignored. For leaving/entering the primary computer there are also the upstream
+`core/enterCommand` and `core/exitCommand` hooks.
+
+### Shared (KVM-switched) monitor and hidden outputs
+
+Deskflow models the server as one rectangle: the bounding box of the outputs
+niri currently has enabled. If a monitor is shared with another computer through
+a KVM switch and stays enabled, the cursor has to cross its (invisible) area
+before it can reach a client linked past it. On niri there are three ways to
+avoid that:
+
+- **Let the monitor disconnect when it switches inputs.** niri then removes the
+  output; the backend shrinks the computer shape, emits `ComputerShapeChanged`
+  and moves the barrier to the remaining screen's edge. The layout origin is
+  normalised to 0,0, so outputs may sit at any position (including negative
+  coordinates).
+- **Arrange the outputs like Input Director's trick:** put the always-on monitor
+  on the right of the shared one (`niri msg output DP-2 position set -- -2560 0`,
+  or `position` in the niri config). The right edge of the Deskflow computer is
+  then the right edge of the always-on monitor, so moving right there switches
+  to the client directly, while moving left from it enters the shared output as
+  usual.
+- **Disable the hidden output while the other computer uses the monitor:**
+  `niri msg output DP-2 off` (for example from a niri key binding) and bring it
+  back on return with `[computer_kim] enterCommand=niri msg output DP-2 on` or
+  the global `core/enterCommand`.
+
 ### Requirements
 
 - Compositor protocols: `zwlr_layer_shell_v1`, `zwp_pointer_constraints_v1`,

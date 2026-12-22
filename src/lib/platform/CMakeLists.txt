@@ -160,6 +160,7 @@ elseif(UNIX)
     set(WLR_PROTOCOLS_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/wayland-protocols)
     file(MAKE_DIRECTORY ${WLR_PROTOCOLS_OUT_DIR})
     set(WLR_PROTOCOLS
+      ext-data-control-v1
       keyboard-shortcuts-inhibit-unstable-v1
       pointer-constraints-unstable-v1
       relative-pointer-unstable-v1

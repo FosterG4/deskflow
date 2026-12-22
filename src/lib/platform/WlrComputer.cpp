@@ -15,12 +15,19 @@
 #include "deskflow/IPrimaryComputer.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
+#include "platform/EiClipboard.h"
 #include "platform/EiKeyState.h"
 #include "platform/WlrEventQueueBuffer.h"
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+#include "platform/PortalClipboard.h"
+#endif
+
+#include <QByteArray>
 
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "ext-data-control-v1-client-protocol.h"
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
@@ -40,6 +47,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -152,6 +160,22 @@ struct WlrComputer::Impl
   zwp_relative_pointer_manager_v1 *relativePointerManager = nullptr;
   zwp_keyboard_shortcuts_inhibit_manager_v1 *shortcutInhibitManager = nullptr;
 
+  // clipboard (ext-data-control-v1)
+  struct DataOffer
+  {
+    ext_data_control_offer_v1 *proxy = nullptr;
+    std::vector<std::string> mimes;
+  };
+  ext_data_control_manager_v1 *dataControlManager = nullptr;
+  ext_data_control_device_v1 *dataControlDevice = nullptr;
+  ext_data_control_source_v1 *dataSource = nullptr;
+  std::vector<std::unique_ptr<DataOffer>> pendingOffers;
+  std::unique_ptr<DataOffer> selectionOffer;
+  bool ownSelection = false;
+  bool initialized = false;
+  std::unique_ptr<deskflow::EiClipboard> clipboardCache;
+  size_t maximumClipboardSize = std::numeric_limits<size_t>::max();
+
   zwlr_virtual_pointer_v1 *virtualPointer = nullptr;
   zwp_virtual_keyboard_v1 *virtualKeyboard = nullptr;
   bool virtualKeymapSent = false;
@@ -226,6 +250,22 @@ struct WlrComputer::Impl
   void destroyVirtualDevices();
   void sendVirtualKeymap();
   void sendVirtualModifiers();
+
+  void finishInit();
+  void ensureDataControlDevice();
+  void destroyDataControl();
+  void onDataOffer(ext_data_control_offer_v1 *offer);
+  void onSelection(ext_data_control_offer_v1 *offer);
+  void onPrimarySelection(ext_data_control_offer_v1 *offer);
+  void onDataControlFinished();
+  void onSourceSend(const char *mime, int32_t fd);
+  void onSourceCancelled(ext_data_control_source_v1 *source);
+  void processSelection();
+  QByteArray readOfferBytes(const DataOffer *offer, const std::string &mime, size_t maxBytes) const;
+  QByteArray encodeSelection(const std::string &mime) const;
+  bool setLocalClipboard(const IClipboard *clipboard);
+  bool getLocalClipboard(IClipboard *clipboard) const;
+  void sendClipboardEvent(EventTypes type, ClipboardID id);
 
   void updateLayout();
   void rebuildBarriers();
@@ -554,6 +594,53 @@ const zwp_keyboard_shortcuts_inhibitor_v1_listener shortcutInhibitorListener = {
     shortcutInhibitorActive, shortcutInhibitorInactive
 };
 
+using DataOffer = WlrComputer::Impl::DataOffer;
+
+void dataControlOfferMime(void *data, ext_data_control_offer_v1 *, const char *mime)
+{
+  static_cast<DataOffer *>(data)->mimes.emplace_back(mime ? mime : "");
+}
+
+const ext_data_control_offer_v1_listener dataControlOfferListener = {dataControlOfferMime};
+
+void dataControlDataOffer(void *data, ext_data_control_device_v1 *, ext_data_control_offer_v1 *offer)
+{
+  static_cast<Impl *>(data)->onDataOffer(offer);
+}
+
+void dataControlSelection(void *data, ext_data_control_device_v1 *, ext_data_control_offer_v1 *offer)
+{
+  static_cast<Impl *>(data)->onSelection(offer);
+}
+
+void dataControlFinished(void *data, ext_data_control_device_v1 *)
+{
+  static_cast<Impl *>(data)->onDataControlFinished();
+}
+
+void dataControlPrimarySelection(void *data, ext_data_control_device_v1 *, ext_data_control_offer_v1 *offer)
+{
+  static_cast<Impl *>(data)->onPrimarySelection(offer);
+}
+
+const ext_data_control_device_v1_listener dataControlDeviceListener = {
+    dataControlDataOffer, dataControlSelection, dataControlFinished, dataControlPrimarySelection
+};
+
+void dataControlSourceSend(void *data, ext_data_control_source_v1 *, const char *mime, int32_t fd)
+{
+  static_cast<Impl *>(data)->onSourceSend(mime, fd);
+}
+
+void dataControlSourceCancelled(void *data, ext_data_control_source_v1 *source)
+{
+  static_cast<Impl *>(data)->onSourceCancelled(source);
+}
+
+const ext_data_control_source_v1_listener dataControlSourceListener = {
+    dataControlSourceSend, dataControlSourceCancelled
+};
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -562,6 +649,7 @@ const zwp_keyboard_shortcuts_inhibitor_v1_listener shortcutInhibitorListener = {
 
 WlrComputer::Impl::Impl(WlrComputer *computer, IEventQueue *eventQueue) : q(computer), events(eventQueue)
 {
+  clipboardCache = std::make_unique<deskflow::EiClipboard>(kClipboardClipboard);
   keyState = new deskflow::EiKeyState([this](std::uint32_t keycode, bool isDown) { fakeKey(keycode, isDown); }, events);
   try {
     initWayland();
@@ -663,6 +751,11 @@ void WlrComputer::Impl::initWayland()
 
 void WlrComputer::Impl::destroyWayland()
 {
+  destroyDataControl();
+  if (dataControlManager) {
+    ext_data_control_manager_v1_destroy(dataControlManager);
+    dataControlManager = nullptr;
+  }
   if (virtualKeyboard) {
     zwp_virtual_keyboard_v1_destroy(virtualKeyboard);
     virtualKeyboard = nullptr;
@@ -781,6 +874,14 @@ void WlrComputer::Impl::onRegistryGlobal(std::uint32_t name, const char *interfa
     for (auto &output : outputs) {
       ensureXdgOutput(output.get());
     }
+  } else if (iface == ext_data_control_manager_v1_interface.name) {
+    if (dataControlManager) {
+      return;
+    }
+    dataControlManager = static_cast<ext_data_control_manager_v1 *>(bind(&ext_data_control_manager_v1_interface, 1));
+    if (initialized) {
+      ensureDataControlDevice();
+    }
   } else if (iface == zwlr_layer_shell_v1_interface.name) {
     layerShell = static_cast<zwlr_layer_shell_v1 *>(bind(&zwlr_layer_shell_v1_interface, 4));
   } else if (iface == zwlr_virtual_pointer_manager_v1_interface.name) {
@@ -896,6 +997,10 @@ void WlrComputer::Impl::onSeatCapabilities(std::uint32_t caps)
     }
     keyboard = nullptr;
   }
+
+  if (initialized) {
+    ensureDataControlDevice();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -975,6 +1080,361 @@ void WlrComputer::Impl::sendVirtualModifiers()
   std::uint32_t group = 0;
   keyState->getModifiers(depressed, latched, locked, group);
   zwp_virtual_keyboard_v1_modifiers(virtualKeyboard, depressed, latched, locked, group);
+}
+
+// ---------------------------------------------------------------------------
+// clipboard (ext-data-control-v1)
+// ---------------------------------------------------------------------------
+
+void WlrComputer::Impl::finishInit()
+{
+  initialized = true;
+  if (!dataControlManager) {
+    LOG_WARN("wayland wlr backend: compositor has no ext_data_control_manager_v1, clipboard sharing disabled");
+    return;
+  }
+  ensureDataControlDevice();
+  if (!dataControlDevice) {
+    LOG_WARN("wayland wlr backend: failed to create the data-control device, clipboard sharing disabled");
+    return;
+  }
+  // Receive the initial offers/selection the compositor sends on device creation.
+  wl_display_roundtrip(display);
+  LOG_INFO("wayland wlr backend: clipboard sharing via ext-data-control-v1");
+}
+
+void WlrComputer::Impl::ensureDataControlDevice()
+{
+  if (dataControlDevice || !dataControlManager || !seat) {
+    return;
+  }
+  dataControlDevice = ext_data_control_manager_v1_get_data_device(dataControlManager, seat);
+  ext_data_control_device_v1_add_listener(dataControlDevice, &dataControlDeviceListener, this);
+  wl_display_flush(display);
+}
+
+void WlrComputer::Impl::destroyDataControl()
+{
+  if (dataSource) {
+    ext_data_control_source_v1_destroy(dataSource);
+    dataSource = nullptr;
+  }
+  ownSelection = false;
+  if (selectionOffer) {
+    ext_data_control_offer_v1_destroy(selectionOffer->proxy);
+    selectionOffer.reset();
+  }
+  for (auto &offer : pendingOffers) {
+    if (offer->proxy) {
+      ext_data_control_offer_v1_destroy(offer->proxy);
+    }
+  }
+  pendingOffers.clear();
+  if (dataControlDevice) {
+    ext_data_control_device_v1_destroy(dataControlDevice);
+    dataControlDevice = nullptr;
+  }
+}
+
+void WlrComputer::Impl::onDataOffer(ext_data_control_offer_v1 *offer)
+{
+  if (!offer) {
+    return;
+  }
+  auto entry = std::make_unique<DataOffer>();
+  entry->proxy = offer;
+  ext_data_control_offer_v1_add_listener(offer, &dataControlOfferListener, entry.get());
+  pendingOffers.push_back(std::move(entry));
+}
+
+void WlrComputer::Impl::onSelection(ext_data_control_offer_v1 *offer)
+{
+  if (selectionOffer) {
+    ext_data_control_offer_v1_destroy(selectionOffer->proxy);
+    selectionOffer.reset();
+  }
+  if (offer) {
+    auto it = std::find_if(pendingOffers.begin(), pendingOffers.end(), [offer](const auto &entry) {
+      return entry->proxy == offer;
+    });
+    if (it != pendingOffers.end()) {
+      selectionOffer = std::move(*it);
+      pendingOffers.erase(it);
+    }
+  }
+  // While our own source is the selection, a selection event is either our own
+  // offer or a foreign one announced before the source got cancelled; in the
+  // latter case onSourceCancelled() processes it.
+  if (initialized && !ownSelection) {
+    processSelection();
+  }
+}
+
+void WlrComputer::Impl::onPrimarySelection(ext_data_control_offer_v1 *offer)
+{
+  if (!offer) {
+    return;
+  }
+  auto it = std::find_if(pendingOffers.begin(), pendingOffers.end(), [offer](const auto &entry) {
+    return entry->proxy == offer;
+  });
+  if (it != pendingOffers.end()) {
+    ext_data_control_offer_v1_destroy((*it)->proxy);
+    pendingOffers.erase(it);
+  }
+}
+
+void WlrComputer::Impl::onDataControlFinished()
+{
+  LOG_WARN("wayland wlr backend: data-control device finished, clipboard sharing stopped");
+  if (dataControlDevice) {
+    ext_data_control_device_v1_destroy(dataControlDevice);
+    dataControlDevice = nullptr;
+  }
+  if (dataSource) {
+    ext_data_control_source_v1_destroy(dataSource);
+    dataSource = nullptr;
+  }
+  ownSelection = false;
+}
+
+QByteArray WlrComputer::Impl::readOfferBytes(const DataOffer *offer, const std::string &mime, size_t maxBytes) const
+{
+  QByteArray out;
+  if (!offer || !offer->proxy) {
+    return out;
+  }
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+    LOG_WARN("clipboard: failed to create pipe: %s", strerror(errno));
+    return out;
+  }
+  ext_data_control_offer_v1_receive(offer->proxy, mime.c_str(), fds[1]);
+  wl_display_flush(display);
+  close(fds[1]);
+
+  const qsizetype limit = static_cast<qsizetype>(std::min<size_t>(maxBytes, std::numeric_limits<int>::max()));
+  char buf[65536];
+  while (out.size() < limit) {
+    struct pollfd pfd = {fds[0], POLLIN, 0};
+    if (poll(&pfd, 1, 250) <= 0) {
+      break;
+    }
+    const auto want = std::min<size_t>(sizeof(buf), static_cast<size_t>(limit - out.size()));
+    const ssize_t n = read(fds[0], buf, want);
+    if (n <= 0) {
+      break;
+    }
+    out.append(buf, static_cast<qsizetype>(n));
+  }
+  close(fds[0]);
+  return out;
+}
+
+QByteArray WlrComputer::Impl::encodeSelection(const std::string &mime) const
+{
+  if (!clipboardCache) {
+    return {};
+  }
+  auto format = IClipboard::Format::Text;
+  if (mime == "image/png") {
+    format = IClipboard::Format::Bitmap;
+  } else if (mime.rfind("text/html", 0) == 0) {
+    format = IClipboard::Format::HTML;
+  }
+
+  clipboardCache->open(0);
+  QByteArray raw;
+  if (clipboardCache->has(format)) {
+    raw = QByteArray::fromStdString(clipboardCache->get(format));
+  }
+  clipboardCache->close();
+  if (raw.isEmpty()) {
+    return {};
+  }
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+  return deskflow::PortalClipboard::encodeFormat(format, raw);
+#else
+  return format == IClipboard::Format::Bitmap ? QByteArray() : raw;
+#endif
+}
+
+void WlrComputer::Impl::processSelection()
+{
+  if (ownSelection || !selectionOffer || !clipboardCache) {
+    return;
+  }
+  struct MimeFormat
+  {
+    const char *mime;
+    IClipboard::Format format;
+  };
+  // Richer formats first; later entries only fill formats not read yet.
+  static constexpr MimeFormat kMimes[] = {
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+      {"image/png", IClipboard::Format::Bitmap},
+#endif
+      {"text/html", IClipboard::Format::HTML},   {"text/plain;charset=utf-8", IClipboard::Format::Text},
+      {"text/plain", IClipboard::Format::Text},  {"UTF8_STRING", IClipboard::Format::Text},
+  };
+
+  const auto &available = selectionOffer->mimes;
+  if (available.empty()) {
+    return;
+  }
+  const size_t maxBytes = maximumClipboardSize > (std::numeric_limits<size_t>::max() / 1024)
+                              ? std::numeric_limits<size_t>::max()
+                              : maximumClipboardSize * 1024;
+
+  std::vector<std::pair<IClipboard::Format, std::string>> reads;
+  for (const auto &entry : kMimes) {
+    const bool already =
+        std::any_of(reads.begin(), reads.end(), [&](const auto &read) { return read.first == entry.format; });
+    if (already || std::find(available.begin(), available.end(), entry.mime) == available.end()) {
+      continue;
+    }
+    QByteArray bytes = readOfferBytes(selectionOffer.get(), entry.mime, maxBytes);
+    if (bytes.isEmpty()) {
+      continue;
+    }
+    if (entry.format != IClipboard::Format::Bitmap) {
+      while (bytes.endsWith('\0')) {
+        bytes.chop(1);
+      }
+      bytes.replace("\r\n", "\n");
+    }
+    QByteArray data;
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+    data = deskflow::PortalClipboard::decodeFormat(entry.format, bytes);
+#else
+    data = entry.format == IClipboard::Format::Bitmap ? QByteArray() : bytes;
+#endif
+    if (data.isEmpty()) {
+      continue;
+    }
+    reads.emplace_back(entry.format, std::string(data.constData(), static_cast<size_t>(data.size())));
+  }
+
+  if (reads.empty()) {
+    LOG_DEBUG("clipboard: data-control selection produced no supported data");
+    return;
+  }
+
+  clipboardCache->open(0);
+  clipboardCache->empty();
+  for (const auto &[format, data] : reads) {
+    clipboardCache->add(format, data);
+  }
+  clipboardCache->close();
+  LOG_DEBUG("clipboard: read local selection, %zu format(s)", reads.size());
+  sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+}
+
+void WlrComputer::Impl::onSourceSend(const char *mime, int32_t fd)
+{
+  const QByteArray bytes = encodeSelection(mime ? mime : "");
+  qsizetype written = 0;
+  while (written < bytes.size()) {
+    struct pollfd pfd = {fd, POLLOUT, 0};
+    if (poll(&pfd, 1, 250) <= 0) {
+      LOG_WARN("clipboard: timed out writing the selection");
+      break;
+    }
+    const ssize_t n = write(fd, bytes.constData() + written, static_cast<size_t>(bytes.size() - written));
+    if (n <= 0) {
+      LOG_WARN("clipboard: write failed: %s", strerror(errno));
+      break;
+    }
+    written += n;
+  }
+  close(fd);
+  LOG_DEBUG("clipboard: served %s (%lld bytes)", mime ? mime : "?", static_cast<long long>(written));
+}
+
+void WlrComputer::Impl::onSourceCancelled(ext_data_control_source_v1 *source)
+{
+  ext_data_control_source_v1_destroy(source);
+  if (dataSource == source) {
+    dataSource = nullptr;
+    ownSelection = false;
+    // A foreign selection may already have been announced while our source
+    // was still current; process it now.
+    if (initialized) {
+      processSelection();
+    }
+  }
+}
+
+bool WlrComputer::Impl::setLocalClipboard(const IClipboard *clipboard)
+{
+  if (!clipboard || !clipboardCache || !dataControlManager || !dataControlDevice) {
+    return false;
+  }
+  if (!IClipboard::copy(clipboardCache.get(), clipboard)) {
+    return false;
+  }
+
+  clipboardCache->open(0);
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+  const bool hasBitmap = clipboardCache->has(IClipboard::Format::Bitmap);
+#else
+  const bool hasBitmap = false;
+#endif
+  const bool hasHtml = clipboardCache->has(IClipboard::Format::HTML);
+  const bool hasText = clipboardCache->has(IClipboard::Format::Text);
+  clipboardCache->close();
+
+  std::vector<std::string> mimes;
+  if (hasBitmap) {
+    mimes.emplace_back("image/png");
+  }
+  if (hasHtml) {
+    mimes.emplace_back("text/html");
+  }
+  if (hasText) {
+    for (const char *mime : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"}) {
+      mimes.emplace_back(mime);
+    }
+  }
+  if (mimes.empty()) {
+    LOG_DEBUG("clipboard: nothing to offer, clipboard content is empty");
+    return true;
+  }
+
+  if (dataSource) {
+    ext_data_control_source_v1_destroy(dataSource);
+    dataSource = nullptr;
+  }
+  dataSource = ext_data_control_manager_v1_create_data_source(dataControlManager);
+  ext_data_control_source_v1_add_listener(dataSource, &dataControlSourceListener, this);
+  for (const auto &mime : mimes) {
+    ext_data_control_source_v1_offer(dataSource, mime.c_str());
+  }
+  ownSelection = true;
+  ext_data_control_device_v1_set_selection(dataControlDevice, dataSource);
+  wl_display_flush(display);
+  LOG_DEBUG("clipboard: offering %zu mime type(s) on the wayland selection", mimes.size());
+  return true;
+}
+
+bool WlrComputer::Impl::getLocalClipboard(IClipboard *clipboard) const
+{
+  if (!clipboard || !clipboardCache) {
+    return false;
+  }
+  return IClipboard::copy(clipboard, clipboardCache.get());
+}
+
+void WlrComputer::Impl::sendClipboardEvent(EventTypes type, ClipboardID id)
+{
+  auto *info = static_cast<IComputer::ClipboardInfo *>(malloc(sizeof(IComputer::ClipboardInfo)));
+  if (info == nullptr) {
+    LOG_ERR("malloc failed for ClipboardInfo");
+    return;
+  }
+  info->m_id = id;
+  info->m_sequenceNumber = sequenceNumber;
+  sendEvent(type, info);
 }
 
 void WlrComputer::Impl::fakeKey(std::uint32_t keycode, bool isDown)
@@ -1975,6 +2435,7 @@ WlrComputer::WlrComputer(bool isPrimary, IEventQueue *eventQueue) : PlatformComp
   m_events->addHandler(EventTypes::System, m_events->getSystemTarget(), [this](const Event &) {
     m_impl->handleSystemEvent();
   });
+  m_impl->finishInit();
 }
 
 WlrComputer::~WlrComputer()
@@ -1989,9 +2450,12 @@ void *WlrComputer::getEventTarget() const
   return const_cast<void *>(static_cast<const void *>(this));
 }
 
-bool WlrComputer::getClipboard(ClipboardID, IClipboard *) const
+bool WlrComputer::getClipboard(ClipboardID id, IClipboard *clipboard) const
 {
-  return false;
+  if (id != kClipboardClipboard) {
+    return false;
+  }
+  return m_impl->getLocalClipboard(clipboard);
 }
 
 void WlrComputer::getShape(std::int32_t &x, std::int32_t &y, std::int32_t &width, std::int32_t &height) const
@@ -2103,7 +2567,6 @@ void WlrComputer::fakeKey(std::uint32_t keycode, bool isDown) const
 
 void WlrComputer::enable()
 {
-  LOG_INFO("wayland wlr backend: clipboard sharing is not available with this backend");
   m_impl->enabled = true;
   m_impl->ensureVirtualDevices();
   m_impl->rebuildBarriers();
@@ -2137,9 +2600,12 @@ void WlrComputer::leave()
   m_impl->beginCapture();
 }
 
-bool WlrComputer::setClipboard(ClipboardID, const IClipboard *)
+bool WlrComputer::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
-  return false;
+  if (id != kClipboardClipboard) {
+    return false;
+  }
+  return m_impl->setLocalClipboard(clipboard);
 }
 
 void WlrComputer::checkClipboards()
@@ -2162,8 +2628,18 @@ void WlrComputer::resetOptions()
 {
 }
 
-void WlrComputer::setOptions(const OptionsList &)
+void WlrComputer::setOptions(const OptionsList &options)
 {
+  for (auto it = options.begin(); it != options.end(); ++it) {
+    if (*it == kOptionClipboardSharingSize) {
+      ++it;
+      if (it == options.end()) {
+        break;
+      }
+      m_impl->maximumClipboardSize = *it;
+      LOG_DEBUG("computer received clipboard size limit: %zu KB", m_impl->maximumClipboardSize);
+    }
+  }
 }
 
 void WlrComputer::setSequenceNumber(std::uint32_t seqNum)

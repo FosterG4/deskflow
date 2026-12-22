@@ -1,6 +1,8 @@
-# Fork release: builds Linux (Arch package + staged /usr tarball) and Windows
-# (MSI + portable ZIP) packages on every v* tag (or on demand) and attaches
-# them to a GitHub release.
+# Fork release: builds Linux packages (Arch package, .deb, .rpm and a staged
+# /usr tarball) on every v* tag (or on demand) and attaches them to a GitHub
+# release.  Windows has no prebuilt binaries here; the fork changes are
+# server-side only, the stock upstream 1.27.0 client is wire-compatible and
+# the fork can be built for Windows with the upstream build instructions.
 name: Fork Release
 
 on:
@@ -15,9 +17,6 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  CMAKE_CONFIGURE: "cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON"
 
 jobs:
   linux-release:
@@ -71,49 +70,75 @@ jobs:
             deskflow-*.pkg.tar.zst
             deskflow-*.tar.gz
 
-  windows-release:
-    runs-on: windows-2022
-    timeout-minutes: 90
+  deb-release:
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    timeout-minutes: 45
 
     steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq git cmake ninja-build build-essential xorg-dev libx11-dev \
+            libxtst-dev libssl-dev libxkbfile-dev qt6-base-dev qt6-tools-dev \
+            libxkbregistry-dev libxkbcommon-dev libxkbcommon-x11-dev libei-dev \
+            libportal-dev libwayland-dev libwayland-bin help2man
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      # Sets up the MSVC environment (vcvarsall) for the build shell.
-      - name: Setup VC++ environment
-        uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: amd64
-          spectre: true
+      - name: Build .deb package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTS=OFF -DPACKAGE_VERSION_LABEL="$VERSION"
+          cmake --build build -j"$(nproc)" --target package
+          mv build/deskflow*.deb "deskflow-${VERSION}-linux-amd64.deb"
 
-      - name: Install dependencies
-        id: get-deps
-        uses: ./.github/actions/install-dependencies
-        with:
-          qt-version: 6.12
-          vcpkg-triplet: x64-windows-release
-
-      - name: Get version
-        uses: ./.github/actions/get-version
-
-      - name: Configure
-        run: ${{env.CMAKE_CONFIGURE}} -G Ninja ${{ steps.get-deps.outputs.vcpkg-cmake-config }} -DPACKAGE_VERSION_LABEL="${{env.DESKFLOW_PACKAGE_VERSION}}"
-
-      - name: Build
-        shell: bash
-        run: cmake --build build --config Release -j8 --target package
-
-      - name: Upload Windows packages
+      - name: Upload .deb package
         uses: actions/upload-artifact@v7
         with:
-          name: windows-packages
-          path: build/deskflow[-_]*.*
+          name: deb-package
+          path: deskflow-*-linux-amd64.deb
+
+  rpm-release:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y git cmake ninja-build gcc-c++ openssl-devel libXtst-devel \
+            libxkbfile-devel qt6-qtbase-devel qt6-qttools-devel libxkbcommon-x11-devel \
+            libei-devel libxkbcommon-devel libportal-devel libxkbcommon-x11-devel \
+            help2man libXinerama-devel libXrandr-devel wayland-devel
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Build .rpm package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTS=OFF -DPACKAGE_VERSION_LABEL="$VERSION"
+          cmake --build build -j"$(nproc)" --target package
+          mv build/deskflow*.rpm "deskflow-${VERSION}-linux-x86_64.rpm"
+
+      - name: Upload .rpm package
+        uses: actions/upload-artifact@v7
+        with:
+          name: rpm-package
+          path: deskflow-*-linux-x86_64.rpm
 
   release:
-    needs: [linux-release, windows-release]
+    needs: [linux-release, deb-release, rpm-release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -128,7 +153,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           cd dist
-          sha256sum deskflow-* Deskflow-* 2>/dev/null > sha256sums.txt || true
+          sha256sum deskflow-* > sha256sums.txt
           cd ..
           cat > release-notes.md <<EOF
           Deskflow **${VERSION}** — fork release of [FosterG4/deskflow](https://github.com/FosterG4/deskflow), based on upstream Deskflow 1.27.0.
@@ -141,12 +166,17 @@ jobs:
           - **Normalised Wayland layout origin**, so outputs positioned at negative/offset coordinates (niri \`output position\`) switch and release the cursor correctly.
           - Motion seen between reaching a barrier and the pointer lock becoming active is buffered so nothing is lost at the crossing.
 
-          ### Assets
+          ### Assets (Linux)
 
           - \`deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` — Arch Linux package (also installs on CachyOS): \`sudo pacman -U deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` (replaces the distro \`deskflow\` package).
+          - \`deskflow-${VERSION}-linux-amd64.deb\` — Debian/Ubuntu package: \`sudo apt install ./deskflow-${VERSION}-linux-amd64.deb\` (or \`sudo dpkg -i …\`).
+          - \`deskflow-${VERSION}-linux-x86_64.rpm\` — RPM package for Fedora/openSUSE: \`sudo dnf install ./deskflow-${VERSION}-linux-x86_64.rpm\` (or \`sudo rpm -U …\`).
           - \`deskflow-${VERSION}-linux-x86_64.tar.gz\` — staged \`/usr\` tree (\`deskflow\`, \`deskflow-core\`, desktop file, icons, docs, translations) for other Linux distributions with Qt 6.7+, libei 1.3+, libportal 0.9.1+, xkbcommon and wayland-client; extract with \`sudo tar -C / -xzf deskflow-${VERSION}-linux-x86_64.tar.gz\`.
-          - \`Deskflow-${VERSION}-win-x64.msi\` / \`Deskflow-${VERSION}-win-x64-portable.zip\` — Windows installer / portable build. The Windows client needs no fork-specific code; it is protocol-compatible with the stock 1.27.0 client.
           - \`sha256sums.txt\`
+
+          ### Windows
+
+          No prebuilt Windows binaries are included in this release — the fork's changes are server-side only. Keep using the stock upstream Deskflow 1.27.0 Windows client (wire-compatible; tested against this server), or **build it yourself** from tag \`v${VERSION}\` following the upstream Windows build instructions (MSVC, Qt 6, vcpkg): https://github.com/deskflow/deskflow/wiki/Building
 
           ### Notes
 
@@ -165,5 +195,4 @@ jobs:
           prerelease: false
           files: |
             dist/deskflow-*
-            dist/Deskflow-*
             dist/sha256sums.txt

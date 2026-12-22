@@ -1,8 +1,13 @@
-# Fork release: builds Linux packages (Arch package, .deb, .rpm and a staged
-# /usr tarball) on every v* tag (or on demand) and attaches them to a GitHub
-# release.  Windows has no prebuilt binaries here; the fork changes are
-# server-side only, the stock upstream 1.27.0 client is wire-compatible and
-# the fork can be built for Windows with the upstream build instructions.
+# Fork release: builds the same package matrix as upstream's continuous
+# release (Arch, Debian/Ubuntu .deb, Fedora/openSUSE .rpm for x86_64 and
+# aarch64, Flatpak for x86_64/aarch64, macOS dmg for arm64/x86_64) on every
+# v* tag (or on demand), excluding Windows, and attaches everything to a
+# GitHub release.
+#
+# Windows is excluded on purpose: the fork's changes are server-side only,
+# the stock upstream Windows client is wire-compatible.  Build the tag
+# yourself with the upstream Windows instructions if you want matching
+# versions: https://github.com/deskflow/deskflow/wiki/Building
 name: Fork Release
 
 on:
@@ -19,7 +24,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-release:
+  linux-arch:
     runs-on: ubuntu-latest
     container: archlinux:latest
     timeout-minutes: 45
@@ -62,25 +67,37 @@ jobs:
           tar -C stage -czf "deskflow-${VERSION}-linux-x86_64.tar.gz" usr
           rm -rf stage
 
-      - name: Upload Linux packages
+      - name: Upload Arch packages
         uses: actions/upload-artifact@v7
         with:
-          name: linux-packages
+          name: arch-packages
           path: |
             deskflow-*.pkg.tar.zst
             deskflow-*.tar.gz
 
-  deb-release:
-    runs-on: ubuntu-latest
-    container: debian:stable-slim
+  linux-deb:
+    name: deb-${{ matrix.image }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runs-on }}
+    container: ${{ matrix.image }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian:stable-slim, debian:testing-slim, ubuntu:latest, ubuntu:devel]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runs-on: ubuntu-latest
+          - arch: aarch64
+            runs-on: ubuntu-24.04-arm
 
     steps:
       - name: Install build dependencies
         run: |
+          export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
-          apt-get install -y -qq git cmake ninja-build build-essential xorg-dev libx11-dev \
-            libxtst-dev libssl-dev libxkbfile-dev qt6-base-dev qt6-tools-dev \
+          apt-get install -y -qq git ca-certificates cmake pkg-config ninja-build build-essential xorg-dev \
+            libx11-dev libxtst-dev libssl-dev libxkbfile-dev qt6-base-dev qt6-tools-dev \
             libxkbregistry-dev libxkbcommon-dev libxkbcommon-x11-dev libei-dev \
             libportal-dev libwayland-dev libwayland-bin help2man
 
@@ -96,26 +113,51 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DBUILD_TESTS=OFF -DPACKAGE_VERSION_LABEL="$VERSION"
           cmake --build build -j"$(nproc)" --target package
-          mv build/deskflow*.deb "deskflow-${VERSION}-linux-amd64.deb"
+          ls -la build/deskflow*.deb
 
       - name: Upload .deb package
         uses: actions/upload-artifact@v7
         with:
-          name: deb-package
-          path: deskflow-*-linux-amd64.deb
+          name: deb-${{ strategy.job-index }}
+          path: build/deskflow*.deb
 
-  rpm-release:
-    runs-on: ubuntu-latest
-    container: fedora:latest
-    timeout-minutes: 45
+  linux-rpm:
+    name: rpm-${{ matrix.image }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runs-on }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [fedora:latest, fedora:rawhide, "opensuse/tumbleweed:latest"]
+        arch: [x86_64, aarch64]
+        include:
+          - image: fedora:latest
+            family: fed
+          - image: fedora:rawhide
+            family: fed
+          - image: "opensuse/tumbleweed:latest"
+            family: suse
+          - arch: x86_64
+            runs-on: ubuntu-latest
+          - arch: aarch64
+            runs-on: ubuntu-24.04-arm
 
     steps:
       - name: Install build dependencies
         run: |
-          dnf install -y git cmake ninja-build gcc-c++ openssl-devel libXtst-devel \
-            libxkbfile-devel qt6-qtbase-devel qt6-qttools-devel libxkbcommon-x11-devel \
-            libei-devel libxkbcommon-devel libportal-devel libxkbcommon-x11-devel \
-            help2man libXinerama-devel libXrandr-devel wayland-devel
+          if [ "${{ matrix.family }}" = "fed" ]; then
+            dnf install -y git cmake pkgconf-pkg-config ninja-build gcc-c++ openssl-devel libXtst-devel \
+              libxkbfile-devel qt6-qtbase-devel qt6-qttools-devel libxkbcommon-x11-devel \
+              libei-devel libxkbcommon-devel libportal-devel help2man libXinerama-devel libXrandr-devel \
+              wayland-devel
+          else
+            zypper refresh
+            zypper install -y --force-resolution git cmake pkg-config ninja gcc-c++ libopenssl-devel \
+              libXtst-devel libxkbfile-devel qt6-base-devel qt6-tools-devel qt6-linguist-devel \
+              libxkbcommon-devel libxkbcommon-x11-devel libxkbregistry-devel libei-devel libportal-devel \
+              help2man libXinerama-devel libXrandr-devel wayland-devel
+          fi
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -129,16 +171,113 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DBUILD_TESTS=OFF -DPACKAGE_VERSION_LABEL="$VERSION"
           cmake --build build -j"$(nproc)" --target package
-          mv build/deskflow*.rpm "deskflow-${VERSION}-linux-x86_64.rpm"
+          ls -la build/deskflow*.rpm
 
       - name: Upload .rpm package
         uses: actions/upload-artifact@v7
         with:
-          name: rpm-package
-          path: deskflow-*-linux-x86_64.rpm
+          name: rpm-${{ strategy.job-index }}
+          path: build/deskflow*.rpm
+
+  flatpak:
+    name: flatpak-${{ matrix.arch }}
+    runs-on: ${{ matrix.runs-on }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.10
+      options: --privileged
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs-on: ubuntu-latest
+          - arch: aarch64
+            runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Get version
+        uses: ./.github/actions/get-version
+
+      - name: Build
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: deskflow-${{ env.DESKFLOW_PACKAGE_VERSION }}-linux-${{ matrix.arch }}.flatpak
+          manifest-path: deploy/linux/flatpak/org.deskflow.deskflow.yml
+          cache-key: flatpak-builder-${{ matrix.arch }}-2.0
+          arch: ${{ matrix.arch }}
+          upload-artifact: false
+
+      - name: Upload flatpak
+        uses: actions/upload-artifact@v7
+        with:
+          name: flatpak-${{ matrix.arch }}
+          path: deskflow-*.flatpak
+
+  macos:
+    name: macos-${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: arm64
+            runs-on: macos-15
+            qt-version: 6.12
+            config-args: '-DCMAKE_OSX_ARCHITECTURES="arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=14'
+          - name: x86_64
+            runs-on: macos-15-intel
+            qt-version: 6.9.3
+            config-args: '-DCMAKE_OSX_ARCHITECTURES="x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12 -DCMAKE_OSX_SYSROOT=/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+        with:
+          qt-version: ${{ matrix.qt-version }}
+
+      - name: Configure
+        run: |
+          cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON \
+            ${{ matrix.config-args }} -DPACKAGE_VERSION_LABEL="${GITHUB_REF_NAME#v}"
+
+      - name: Build
+        shell: bash
+        run: |
+          packaged=false
+          for i in $(seq 1 5); do
+            if cmake --build build --config Release -j8 --target package; then
+              packaged=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$packaged" != true ]; then
+            echo "Packaging failed" >&2
+            exit 1
+          fi
+
+      - name: Upload dmg
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ matrix.name }}
+          path: build/deskflow*.dmg
 
   release:
-    needs: [linux-release, deb-release, rpm-release]
+    needs: [linux-arch, linux-deb, linux-rpm, flatpak, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -153,7 +292,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           cd dist
-          sha256sum deskflow-* > sha256sums.txt
+          sha256sum * > sha256sums.txt
           cd ..
           cat > release-notes.md <<EOF
           Deskflow **${VERSION}** — fork release of [FosterG4/deskflow](https://github.com/FosterG4/deskflow), based on upstream Deskflow 1.27.0.
@@ -166,17 +305,18 @@ jobs:
           - **Normalised Wayland layout origin**, so outputs positioned at negative/offset coordinates (niri \`output position\`) switch and release the cursor correctly.
           - Motion seen between reaching a barrier and the pointer lock becoming active is buffered so nothing is lost at the crossing.
 
-          ### Assets (Linux)
+          ### Assets
 
-          - \`deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` — Arch Linux package (also installs on CachyOS): \`sudo pacman -U deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` (replaces the distro \`deskflow\` package).
-          - \`deskflow-${VERSION}-linux-amd64.deb\` — Debian/Ubuntu package: \`sudo apt install ./deskflow-${VERSION}-linux-amd64.deb\` (or \`sudo dpkg -i …\`).
-          - \`deskflow-${VERSION}-linux-x86_64.rpm\` — RPM package for Fedora/openSUSE: \`sudo dnf install ./deskflow-${VERSION}-linux-x86_64.rpm\` (or \`sudo rpm -U …\`).
-          - \`deskflow-${VERSION}-linux-x86_64.tar.gz\` — staged \`/usr\` tree (\`deskflow\`, \`deskflow-core\`, desktop file, icons, docs, translations) for other Linux distributions with Qt 6.7+, libei 1.3+, libportal 0.9.1+, xkbcommon and wayland-client; extract with \`sudo tar -C / -xzf deskflow-${VERSION}-linux-x86_64.tar.gz\`.
+          - Arch Linux: \`deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` (\`sudo pacman -U …\`) and \`deskflow-${VERSION}-linux-x86_64.tar.gz\` (staged \`/usr\` tree).
+          - Debian / Ubuntu: \`deskflow-${VERSION}-debian-*.deb\`, \`deskflow-${VERSION}-ubuntu-*.deb\` for x86_64 and aarch64 (\`sudo apt install ./…\`).
+          - Fedora / openSUSE: \`deskflow-${VERSION}-fedora-*.rpm\`, \`deskflow-${VERSION}-opensuse-tumbleweed-*.rpm\` for x86_64 and aarch64 (\`sudo dnf install ./…\`).
+          - Flatpak: \`deskflow-${VERSION}-linux-x86_64.flatpak\`, \`deskflow-${VERSION}-linux-aarch64.flatpak\`.
+          - macOS: \`deskflow-${VERSION}-macos-arm64.dmg\`, \`deskflow-${VERSION}-macos-x86_64.dmg\` (unsigned).
           - \`sha256sums.txt\`
 
           ### Windows
 
-          No prebuilt Windows binaries are included in this release — the fork's changes are server-side only. Keep using the stock upstream Deskflow 1.27.0 Windows client (wire-compatible; tested against this server), or **build it yourself** from tag \`v${VERSION}\` following the upstream Windows build instructions (MSVC, Qt 6, vcpkg): https://github.com/deskflow/deskflow/wiki/Building
+          Windows builds are intentionally not included. The fork's changes are server-side only: keep using the stock upstream Deskflow 1.27.0 Windows client (wire-compatible; tested against this server), or **build it yourself** from tag \`v${VERSION}\` following the upstream Windows build instructions (MSVC, Qt 6, vcpkg): https://github.com/deskflow/deskflow/wiki/Building
 
           ### Notes
 
@@ -194,5 +334,4 @@ jobs:
           make_latest: true
           prerelease: false
           files: |
-            dist/deskflow-*
-            dist/sha256sums.txt
+            dist/*

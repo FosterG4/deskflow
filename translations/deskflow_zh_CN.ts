@@ -328,6 +328,30 @@ p, li { white-space: pre-wrap; }
         <source>The computer name cannot be the same as an alias. Please either remove the alias or change the computer name.</source>
         <translation type="unfinished">计算机名称不能与别名相同。请删除别名或更改计算机名称。</translation>
     </message>
+    <message>
+        <source>Optional commands run on the server right after switching to or away from this computer. The command line is split and started detached; use sh -c &quot;...&quot; for pipes or redirection.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Commands</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Run on enter</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Command to run on the server when entering this computer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Run on exit</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Command to run on the server when leaving this computer</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>ComputerSetupModel</name>

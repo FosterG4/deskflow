@@ -10,8 +10,10 @@
 
 #include "base/IEventQueue.h"
 #include "base/Log.h"
+#include "common/Settings.h"
 #include "deskflow/AppUtil.h"
 #include "deskflow/Computer.h"
+#include "deskflow/ComputerCommand.h"
 #include "deskflow/DeskflowException.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/OptionTypes.h"
@@ -399,6 +401,31 @@ int32_t Server::getJumpZoneSize(const BaseClientProxy *client) const
   }
 }
 
+void Server::runSwitchCommands(const BaseClientProxy *leaving, const BaseClientProxy *entering, bool forScreensaver)
+{
+  if (forScreensaver) {
+    return;
+  }
+  auto runFor = [this](const BaseClientProxy *computer, const QString &setting, const char *what) {
+    if (computer == nullptr) {
+      return;
+    }
+    const auto name = QString::fromStdString(getName(computer));
+    const auto command = Settings::value(setting.arg(name)).toString().trimmed();
+    if (command.isEmpty()) {
+      return;
+    }
+    LOG_DEBUG("running %s command for \"%s\": %s", what, qPrintable(name), qPrintable(command));
+    if (!deskflow::runComputerCommand(command)) {
+      LOG_WARN("failed to start %s command for \"%s\"", what, qPrintable(name));
+    }
+  };
+  if (leaving != entering) {
+    runFor(leaving, Settings::Computer::ExitCommand, "exit");
+  }
+  runFor(entering, Settings::Computer::EnterCommand, "enter");
+}
+
 void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool forScreensaver)
 {
   assert(dst != nullptr);
@@ -457,6 +484,7 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
   // since that's a waste of time we skip that and just warp the
   // mouse.
   if (m_active != dst) {
+    BaseClientProxy *leaving = m_active;
     // leave active computer
     if (!m_active->leave()) {
       // cannot leave computer
@@ -495,6 +523,7 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
 
     // enter new computer
     m_active->enter(x, y, m_seqNum, m_primaryClient->getToggleMask(), forScreensaver);
+    runSwitchCommands(leaving, dst, forScreensaver);
 
     if (m_enableClipboard) {
       // send the clipboard data to new active computer
@@ -2055,6 +2084,7 @@ void Server::forceLeaveClient(const BaseClientProxy *client)
     // screen saver)
     if (m_activeSaver == nullptr) {
       m_primaryClient->enter(m_x, m_y, m_seqNum, m_primaryClient->getToggleMask(), false);
+      runSwitchCommands(client, m_primaryClient, false);
     }
   }
 

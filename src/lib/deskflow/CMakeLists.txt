@@ -40,6 +40,8 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   ClipboardChunk.h
   Computer.cpp
   Computer.h
+  ComputerCommand.cpp
+  ComputerCommand.h
   DeskflowException.cpp
   DeskflowException.h
   DisplayException.cpp

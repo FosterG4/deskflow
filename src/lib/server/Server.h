@@ -360,6 +360,9 @@ private:
   // force the cursor off of \p client
   void forceLeaveClient(const BaseClientProxy *client);
 
+  // run the configured enter/exit commands for a computer switch
+  void runSwitchCommands(const BaseClientProxy *leaving, const BaseClientProxy *entering, bool forScreensaver);
+
 private:
   class ClipboardInfo
   {

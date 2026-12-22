@@ -221,6 +221,10 @@ struct WlrComputer::Impl
   int32_t shapeY = 0;
   int32_t shapeW = 1;
   int32_t shapeH = 1;
+  // top-left of the layout bounding box in compositor coordinates; the
+  // Deskflow computer shape is always reported with its origin at 0,0
+  int32_t layoutMinX = 0;
+  int32_t layoutMinY = 0;
   bool shapeInitialized = false;
   int32_t cursorX = 0;
   int32_t cursorY = 0;
@@ -1654,8 +1658,8 @@ void WlrComputer::Impl::fakeMouseMove(int32_t x, int32_t y)
   if (!virtualPointer) {
     return;
   }
-  const int32_t relX = std::clamp(x - shapeX, 0, std::max(shapeW - 1, 0));
-  const int32_t relY = std::clamp(y - shapeY, 0, std::max(shapeH - 1, 0));
+  const int32_t relX = std::clamp(x, 0, std::max(shapeW - 1, 0));
+  const int32_t relY = std::clamp(y, 0, std::max(shapeH - 1, 0));
   zwlr_virtual_pointer_v1_motion_absolute(
       virtualPointer, nowMs(), static_cast<std::uint32_t>(relX), static_cast<std::uint32_t>(relY),
       static_cast<std::uint32_t>(std::max(shapeW, 1)), static_cast<std::uint32_t>(std::max(shapeH, 1))
@@ -1741,24 +1745,29 @@ void WlrComputer::Impl::updateLayout()
   const int32_t newH = std::max(maxY - minY, 1);
 
   const bool layoutChanged = rects != lastLayout;
-  const bool shapeChanged = !shapeInitialized || minX != shapeX || minY != shapeY || newW != shapeW || newH != shapeH;
+  const bool shapeChanged = !shapeInitialized || newW != shapeW || newH != shapeH;
 
-  shapeX = minX;
-  shapeY = minY;
+  if (layoutChanged) {
+    LOG_DEBUG("wayland wlr backend: layout bounding box %dx%d at %d,%d", newW, newH, minX, minY);
+  }
+  layoutMinX = minX;
+  layoutMinY = minY;
+  shapeX = 0;
+  shapeY = 0;
   shapeW = newW;
   shapeH = newH;
 
   if (!shapeInitialized) {
-    cursorX = shapeX + shapeW / 2;
-    cursorY = shapeY + shapeH / 2;
+    cursorX = shapeW / 2;
+    cursorY = shapeH / 2;
     shapeInitialized = true;
   } else if (shapeChanged) {
-    cursorX = std::clamp(cursorX, shapeX, shapeX + shapeW - 1);
-    cursorY = std::clamp(cursorY, shapeY, shapeY + shapeH - 1);
+    cursorX = std::clamp(cursorX, 0, shapeW - 1);
+    cursorY = std::clamp(cursorY, 0, shapeH - 1);
   }
 
   if (shapeChanged) {
-    LOG_INFO("wayland wlr backend: screen layout %dx%d at %d,%d", shapeW, shapeH, shapeX, shapeY);
+    LOG_INFO("wayland wlr backend: screen layout %dx%d", shapeW, shapeH);
     sendEvent(EventTypes::ComputerShapeChanged, nullptr);
   }
 
@@ -2071,16 +2080,16 @@ void WlrComputer::Impl::onLayerClosed(Barrier *barrier)
 
 void WlrComputer::Impl::pointerPosition(const Barrier *barrier, double sx, double sy, int32_t &gx, int32_t &gy) const
 {
-  gx = barrier->originX + static_cast<int32_t>(std::llround(sx));
-  gy = barrier->originY + static_cast<int32_t>(std::llround(sy));
-  gx = std::clamp(gx, shapeX, shapeX + std::max(shapeW - 1, 0));
-  gy = std::clamp(gy, shapeY, shapeY + std::max(shapeH - 1, 0));
+  gx = barrier->originX + static_cast<int32_t>(std::llround(sx)) - layoutMinX;
+  gy = barrier->originY + static_cast<int32_t>(std::llround(sy)) - layoutMinY;
+  gx = std::clamp(gx, 0, std::max(shapeW - 1, 0));
+  gy = std::clamp(gy, 0, std::max(shapeH - 1, 0));
 }
 
 std::pair<double, double> WlrComputer::Impl::releaseHint(const Barrier *barrier, int32_t targetX, int32_t targetY) const
 {
-  double lx = static_cast<double>(targetX - barrier->originX);
-  double ly = static_cast<double>(targetY - barrier->originY);
+  double lx = static_cast<double>(targetX + layoutMinX - barrier->originX);
+  double ly = static_cast<double>(targetY + layoutMinY - barrier->originY);
   const double maxx = static_cast<double>(barrier->width) - 1.0;
   const double maxy = static_cast<double>(barrier->height) - 1.0;
   switch (barrier->edge) {

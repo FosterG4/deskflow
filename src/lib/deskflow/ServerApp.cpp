@@ -43,11 +43,17 @@
 #include "platform/EiComputer.h"
 #endif
 
+#if WINAPI_WAYLAND_WLR
+#include "platform/WlrComputer.h"
+#endif
+
 #if defined(Q_OS_MACOS)
 #include "platform/OSXComputer.h"
 #endif
 
+#include <cstdlib>
 #include <fstream>
+#include <string_view>
 
 using namespace deskflow::server;
 
@@ -399,6 +405,33 @@ deskflow::Computer *ServerApp::createComputer()
   return new deskflow::Computer(new OSXComputer(getEvents(), true), getEvents());
 #else
   if (deskflow::platform::isWayland()) {
+#if WINAPI_WAYLAND_WLR
+    // Input capture through wlr-protocols (layer-shell barriers, pointer lock,
+    // relative pointer, virtual pointer/keyboard) for compositors without an
+    // InputCapture portal backend.  Selected with DESKFLOW_WAYLAND_BACKEND=wlr
+    // or automatically on niri, which has no InputCapture portal.
+    const bool hasWlrOverride = [this] {
+      const char *backend = std::getenv("DESKFLOW_WAYLAND_BACKEND");
+      if (backend == nullptr) {
+        return false;
+      }
+      const std::string_view value{backend};
+      if (value == "wlr") {
+        return true;
+      }
+      if (value != "portal" && value != "libei") {
+        LOG_WARN("unknown DESKFLOW_WAYLAND_BACKEND \"%s\", using the portal backend", backend);
+      }
+      return false;
+    }();
+    const char *backendEnv = std::getenv("DESKFLOW_WAYLAND_BACKEND");
+    const bool autoWlr =
+        backendEnv == nullptr && qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("niri", Qt::CaseInsensitive);
+    if (hasWlrOverride || autoWlr) {
+      LOG_INFO("detected wayland platform (wlr-protocol server backend)");
+      return new deskflow::Computer(new WlrComputer(true, getEvents()), getEvents());
+    }
+#endif
 #if WINAPI_LIBEI
     LOG_INFO("detected wayland platform");
     return new deskflow::Computer(new deskflow::EiComputer(true, getEvents(), true), getEvents());

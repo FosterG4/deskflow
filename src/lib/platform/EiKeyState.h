@@ -8,25 +8,39 @@
 #pragma once
 
 #include "deskflow/KeyState.h"
-#include "platform/EiComputer.h"
 
+#include <cstdint>
+#include <functional>
+#include <string>
 #include <xkbcommon/xkbcommon.h>
 
 struct xkb_context;
 struct xkb_keymap;
 struct xkb_state;
 
+class EventQueueTimer;
+
 namespace deskflow {
+
+class EiComputer;
 
 /// A key state for Ei
 class EiKeyState : public KeyState
 {
 public:
   EiKeyState(EiComputer *computer, IEventQueue *events);
+  EiKeyState(std::function<void(std::uint32_t, bool)> fakeKey, IEventQueue *events);
   ~EiKeyState() override;
 
   void init(int fd, std::size_t len);
   void initDefaultKeymap();
+
+  // Serialize the current XKB keymap (for virtual keyboards that need their own copy).
+  std::string getKeymapString() const;
+
+  // Current modifier state, in the same form wl_keyboard.modifiers uses.
+  void
+  getModifiers(std::uint32_t &depressed, std::uint32_t &latched, std::uint32_t &locked, std::uint32_t &group) const;
 
   // IKeyState overrides
   bool fakeCtrlAltDel() override;
@@ -47,7 +61,7 @@ private:
   std::uint32_t convertModMask(xkb_mod_mask_t xkbModMaskIn, bool mapMod2ToNumLock = false) const;
   void assignGeneratedModifiers(std::uint32_t keycode, KeyMap::KeyItem &item);
 
-  EiComputer *m_computer = nullptr;
+  std::function<void(std::uint32_t, bool)> m_fakeKey;
 
   xkb_context *m_xkb = nullptr;
   xkb_keymap *m_xkbKeymap = nullptr;

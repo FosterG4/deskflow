@@ -151,6 +151,53 @@ elseif(UNIX)
     )
   endif()
 
+  # Server-side input capture for compositors without an InputCapture portal
+  # (niri, sway, Hyprland, ...) using wlr-protocols.
+  find_program(WAYLAND_SCANNER wayland-scanner)
+  pkg_check_modules(WAYLAND_CLIENT QUIET wayland-client)
+  if(WAYLAND_SCANNER AND WAYLAND_CLIENT_FOUND)
+    set(WLR_PROTOCOLS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/wayland/protocols)
+    set(WLR_PROTOCOLS_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/wayland-protocols)
+    file(MAKE_DIRECTORY ${WLR_PROTOCOLS_OUT_DIR})
+    set(WLR_PROTOCOLS
+      keyboard-shortcuts-inhibit-unstable-v1
+      pointer-constraints-unstable-v1
+      relative-pointer-unstable-v1
+      virtual-keyboard-unstable-v1
+      wlr-layer-shell-unstable-v1
+      wlr-virtual-pointer-unstable-v1
+      xdg-output-unstable-v1
+      xdg-shell
+    )
+    set(WLR_PROTOCOL_SOURCES)
+    foreach(WLR_PROTOCOL ${WLR_PROTOCOLS})
+      add_custom_command(
+        OUTPUT
+          ${WLR_PROTOCOLS_OUT_DIR}/${WLR_PROTOCOL}-client-protocol.h
+          ${WLR_PROTOCOLS_OUT_DIR}/${WLR_PROTOCOL}-protocol.c
+        COMMAND ${WAYLAND_SCANNER} client-header ${WLR_PROTOCOLS_DIR}/${WLR_PROTOCOL}.xml ${WLR_PROTOCOLS_OUT_DIR}/${WLR_PROTOCOL}-client-protocol.h
+        COMMAND ${WAYLAND_SCANNER} private-code ${WLR_PROTOCOLS_DIR}/${WLR_PROTOCOL}.xml ${WLR_PROTOCOLS_OUT_DIR}/${WLR_PROTOCOL}-protocol.c
+        DEPENDS ${WLR_PROTOCOLS_DIR}/${WLR_PROTOCOL}.xml
+        COMMENT "Generating Wayland protocol code for ${WLR_PROTOCOL}"
+        VERBATIM
+      )
+      list(APPEND WLR_PROTOCOL_SOURCES
+        ${WLR_PROTOCOLS_OUT_DIR}/${WLR_PROTOCOL}-client-protocol.h
+        ${WLR_PROTOCOLS_OUT_DIR}/${WLR_PROTOCOL}-protocol.c
+      )
+    endforeach()
+    message(STATUS "Enabling Wayland wlr server backend (wayland-client ${WAYLAND_CLIENT_VERSION})")
+    list(APPEND PLATFORM_SOURCES
+      WlrComputer.cpp
+      WlrComputer.h
+      WlrEventQueueBuffer.cpp
+      WlrEventQueueBuffer.h
+      ${WLR_PROTOCOL_SOURCES}
+    )
+  else()
+    message(STATUS "wayland-client or wayland-scanner not found, Wayland wlr server backend disabled")
+  endif()
+
   if(LIBEI_FOUND)
     list(APPEND PLATFORM_SOURCES
       EiClipboard.cpp
@@ -202,6 +249,11 @@ if(UNIX)
       target_compile_definitions(platform PRIVATE HAVE_XKB_KEYMAP_MOD_GET_MASK=1)
     endif()
     target_compile_definitions(platform PUBLIC WINAPI_LIBEI WINAPI_LIBPORTAL)
+    if (WLR_PROTOCOL_SOURCES)
+      target_compile_definitions(platform PUBLIC WINAPI_WAYLAND_WLR)
+      target_include_directories(platform PRIVATE ${WLR_PROTOCOLS_OUT_DIR} ${WAYLAND_CLIENT_INCLUDE_DIRS})
+      target_link_libraries(platform PRIVATE ${WAYLAND_CLIENT_LINK_LIBRARIES})
+    endif()
     if (HAVE_IC_RESTORE)
       target_compile_definitions(platform PUBLIC HAVE_LIBPORTAL_INPUTCAPTURE_RESTORE)
     endif()

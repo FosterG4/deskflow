@@ -11,27 +11,63 @@
 #include "base/Log.h"
 #include "common/Settings.h"
 #include "deskflow/AppUtil.h"
+#include "platform/EiComputer.h"
 #include "platform/XDGKeyUtil.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <unistd.h>
 
 namespace deskflow {
 
 EiKeyState::EiKeyState(EiComputer *computer, IEventQueue *events)
+    : EiKeyState([computer](std::uint32_t keycode, bool isDown) { computer->fakeKey(keycode, isDown); }, events)
+{
+}
+
+EiKeyState::EiKeyState(std::function<void(std::uint32_t, bool)> fakeKey, IEventQueue *events)
     : KeyState(
           events, AppUtil::instance().getKeyboardLayoutList(), Settings::value(Settings::Client::LanguageSync).toBool()
       ),
-      m_computer{computer}
+      m_fakeKey{std::move(fakeKey)}
 {
   m_xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 
   // FIXME: PrimaryClient->enable() calls into our keymap, so we must have
   // one during initial startup - even before we know what our actual keymap is.
-  // Once we get the actual keymap from EIS, we swap it out so hopefully that's
-  // enough.
+  // Once we get the actual keymap from the compositor, we swap it out so
+  // hopefully that's enough.
   initDefaultKeymap();
+}
+
+std::string EiKeyState::getKeymapString() const
+{
+  if (!m_xkbKeymap) {
+    return {};
+  }
+  char *text = xkb_keymap_get_as_string(m_xkbKeymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+  if (!text) {
+    return {};
+  }
+  std::string out{text};
+  std::free(text);
+  return out;
+}
+
+void EiKeyState::getModifiers(
+    std::uint32_t &depressed, std::uint32_t &latched, std::uint32_t &locked, std::uint32_t &group
+) const
+{
+  if (!m_xkbState) {
+    depressed = latched = locked = group = 0;
+    return;
+  }
+  depressed = xkb_state_serialize_mods(m_xkbState, static_cast<xkb_state_component>(XKB_STATE_MODS_DEPRESSED));
+  latched = xkb_state_serialize_mods(m_xkbState, static_cast<xkb_state_component>(XKB_STATE_MODS_LATCHED));
+  locked = xkb_state_serialize_mods(m_xkbState, static_cast<xkb_state_component>(XKB_STATE_MODS_LOCKED));
+  group = xkb_state_serialize_layout(m_xkbState, XKB_STATE_LAYOUT_EFFECTIVE);
 }
 
 void EiKeyState::initDefaultKeymap()
@@ -163,9 +199,11 @@ std::uint32_t EiKeyState::convertModMask(xkb_mod_mask_t xkbModMaskIn, bool mapMo
       modMaskOut |= (1 << kKeyModifierBitControl);
     else if (strcmp(XKB_MOD_NAME_ALT, name) == 0 || strcmp(XKB_VMOD_NAME_ALT, name) == 0)
       modMaskOut |= (1 << kKeyModifierBitAlt);
-    else if (strcmp(XKB_MOD_NAME_LOGO, name) == 0 ||   // aka windows/command key
-             strcmp(XKB_VMOD_NAME_SUPER, name) == 0 || // virtual; usually mapped to logo key
-             strcmp(XKB_VMOD_NAME_HYPER, name) == 0)   // virtual; often mapped to caps lock key
+    else if (
+        strcmp(XKB_MOD_NAME_LOGO, name) == 0 ||   // aka windows/command key
+        strcmp(XKB_VMOD_NAME_SUPER, name) == 0 || // virtual; usually mapped to logo key
+        strcmp(XKB_VMOD_NAME_HYPER, name) == 0
+    ) // virtual; often mapped to caps lock key
       modMaskOut |= (1 << kKeyModifierBitSuper);
     else if (strcmp(XKB_MOD_NAME_MOD5, name) == 0 || strcmp(XKB_VMOD_NAME_LEVEL3, name) == 0)
       modMaskOut |= (1 << kKeyModifierBitAltGr);
@@ -175,9 +213,10 @@ std::uint32_t EiKeyState::convertModMask(xkb_mod_mask_t xkbModMaskIn, bool mapMo
       modMaskOut |= (1 << kKeyModifierBitNumLock);
     else if (strcmp(XKB_VMOD_NAME_SCROLL, name) == 0)
       modMaskOut |= (1 << kKeyModifierBitScrollLock);
-    else if ((strcmp(XKB_VMOD_NAME_META, name) == 0) || // virtual; the old meta (not the new meta/super/logo key)
-             (!mapMod2ToNumLock && strcmp(XKB_MOD_NAME_MOD2, name) == 0) || // spare, sometimes mapped to num lock.
-             (strcmp(XKB_MOD_NAME_MOD3, name) == 0) // spare, could be mapped to alt_r, caps lock, scroll lock, etc.
+    else if (
+        (strcmp(XKB_VMOD_NAME_META, name) == 0) || // virtual; the old meta (not the new meta/super/logo key)
+        (!mapMod2ToNumLock && strcmp(XKB_MOD_NAME_MOD2, name) == 0) || // spare, sometimes mapped to num lock.
+        (strcmp(XKB_MOD_NAME_MOD3, name) == 0) // spare, could be mapped to alt_r, caps lock, scroll lock, etc.
     )
       LOG_VERBOSE("modifier mask %s ignored", name);
     else
@@ -310,7 +349,9 @@ void EiKeyState::fakeKey(const Keystroke &keystroke)
       "fake key: %03x (%08x) %s", keystroke.m_data.m_button.m_button, keystroke.m_data.m_button.m_client,
       keystroke.m_data.m_button.m_press ? "down" : "up"
   );
-  m_computer->fakeKey(keystroke.m_data.m_button.m_button, keystroke.m_data.m_button.m_press);
+  if (m_fakeKey) {
+    m_fakeKey(keystroke.m_data.m_button.m_button, keystroke.m_data.m_button.m_press);
+  }
 }
 
 KeyID EiKeyState::mapKeyFromKeyval(uint32_t keyval) const

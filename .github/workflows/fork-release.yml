@@ -96,7 +96,7 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
-          apt-get install -y -qq git ca-certificates cmake pkg-config ninja-build build-essential xorg-dev \
+          apt-get install -y -qq git ca-certificates file dpkg-dev fakeroot cmake pkg-config ninja-build build-essential xorg-dev \
             libx11-dev libxtst-dev libssl-dev libxkbfile-dev qt6-base-dev qt6-tools-dev \
             libxkbregistry-dev libxkbcommon-dev libxkbcommon-x11-dev libei-dev \
             libportal-dev libwayland-dev libwayland-bin help2man
@@ -147,13 +147,13 @@ jobs:
       - name: Install build dependencies
         run: |
           if [ "${{ matrix.family }}" = "fed" ]; then
-            dnf install -y git cmake pkgconf-pkg-config ninja-build gcc-c++ openssl-devel libXtst-devel \
+            dnf install -y git cmake pkgconf-pkg-config ninja-build rpm-build gcc-c++ openssl-devel libXtst-devel \
               libxkbfile-devel qt6-qtbase-devel qt6-qttools-devel libxkbcommon-x11-devel \
               libei-devel libxkbcommon-devel libportal-devel help2man libXinerama-devel libXrandr-devel \
               wayland-devel
           else
             zypper refresh
-            zypper install -y --force-resolution git cmake pkg-config ninja gcc-c++ libopenssl-devel \
+            zypper install -y --force-resolution git cmake pkg-config ninja rpm-build gcc-c++ libopenssl-devel \
               libXtst-devel libxkbfile-devel qt6-base-devel qt6-tools-devel qt6-linguist-devel \
               libxkbcommon-devel libxkbcommon-x11-devel libxkbregistry-devel libei-devel libportal-devel \
               help2man libXinerama-devel libXrandr-devel wayland-devel

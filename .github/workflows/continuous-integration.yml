@@ -5,11 +5,10 @@
 name: Continuous Integration
 
 on:
-  push:
-    branches: [master]
-    tags:
-      - "v*"
+  # Fork: upstream push/tag triggers disabled; the fork release is built by
+  # fork-release.yml.  Pull requests and manual runs still work.
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

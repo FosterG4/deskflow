@@ -1,0 +1,100 @@
+# Fork release: builds an Arch Linux package and a generic Linux tarball on
+# every v* tag (or on demand) and attaches them to a GitHub release.
+name: Fork Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-release:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel cmake ninja gcc git sudo openssl \
+            libxtst libxkbfile libei libportal libxkbcommon libxkbcommon-x11 \
+            wayland wayland-protocols \
+            qt6-base qt6-tools qt6-svg qt6-translations qt6-declarative \
+            help2man libxinerama libxrandr
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Configure and build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTS=OFF
+          cmake --build build -j"$(nproc)"
+
+      - name: Package (Arch Linux)
+        run: |
+          useradd -m build
+          chown -R build build
+          cd build
+          sudo -u build makepkg -s --noconfirm
+          VERSION="${GITHUB_REF_NAME#v}"
+          mv ./*.pkg.tar.zst "../deskflow-${VERSION}-arch-x86_64.pkg.tar.zst"
+          cd ..
+
+      - name: Package (generic Linux tarball)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DESTDIR="$PWD/stage" cmake --install build --prefix /usr
+          tar -C stage -czf "deskflow-${VERSION}-linux-x86_64.tar.gz" usr
+          rm -rf stage
+
+      - name: Checksums and release notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sha256sum deskflow-* > sha256sums.txt
+          cat > release-notes.md <<EOF
+          Deskflow **${VERSION}** — fork release of [FosterG4/deskflow](https://github.com/FosterG4/deskflow), based on upstream Deskflow 1.27.0.
+
+          ### Fork features
+
+          - **wlr-protocol Wayland server backend** for compositors without the xdg-desktop-portal \`InputCapture\` portal (niri, sway, Hyprland, ...): wlr-layer-shell barrier strips, pointer lock + relative-pointer capture, virtual pointer/keyboard injection, key repeat, xdg-output layout. Selected automatically on niri, or with \`DESKFLOW_WAYLAND_BACKEND=wlr\` (\`=portal\` forces the upstream portal path).
+          - **Clipboard sharing** through \`ext-data-control-v1\` (text, HTML, PNG), with non-blocking pipe I/O.
+          - **Per-computer switch commands**: \`[computer_<name>] enterCommand\` / \`exitCommand\` in \`Deskflow.conf\`, editable in the GUI under *Configure Server → double-click a computer → Commands*.
+          - **Normalised Wayland layout origin**, so outputs positioned at negative/offset coordinates (niri \`output position\`) switch and release the cursor correctly.
+          - Motion seen between reaching a barrier and the pointer lock becoming active is buffered so nothing is lost at the crossing.
+
+          ### Assets
+
+          - \`deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` — Arch Linux package (also installs on CachyOS): \`sudo pacman -U deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` (replaces the distro \`deskflow\` package).
+          - \`deskflow-${VERSION}-linux-x86_64.tar.gz\` — staged \`/usr\` tree (\`deskflow\`, \`deskflow-core\`, desktop file, icons, docs, translations) for other Linux distributions with Qt 6.7+, libei 1.3+, libportal 0.9.1+, xkbcommon and wayland-client; extract with \`sudo tar -C / -xzf deskflow-${VERSION}-linux-x86_64.tar.gz\`.
+          - \`sha256sums.txt\`
+
+          ### Notes
+
+          - The wlr backend does not support global hotkeys or the primary selection. Multi-output layouts use the layout bounding box as the computer shape.
+          - Clients on Wayland still need a \`RemoteDesktop\` portal backend, as in upstream.
+          EOF
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          name: Deskflow ${{ github.ref_name }} (fork)
+          body_path: release-notes.md
+          make_latest: true
+          prerelease: false
+          files: |
+            deskflow-*
+            sha256sums.txt

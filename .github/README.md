@@ -18,6 +18,75 @@ TLS encryption is enabled by default. Wayland is supported. Clipboard sharing is
 > - Discussion also happens on IRC: `#deskflow` or `#deskflow-dev` on [Libera Chat](https://libera.chat/)
 > - Start a [new discussion](https://github.com/deskflow/deskflow/discussions) on our GitHub project.
 
+## Fork additions: Wayland server without the InputCapture portal
+
+This fork (`FosterG4/deskflow`) adds a **wlr-protocols Wayland server backend** so the
+primary computer (server) can share its keyboard and mouse on compositors that do not
+implement the `xdg-desktop-portal` `InputCapture` portal — for example **niri**, **sway**
+or **Hyprland**. Upstream Deskflow only has the portal (`libei`) path on Wayland, which
+means its server cannot start on those compositors.
+
+On niri the backend is selected automatically (`XDG_CURRENT_DESKTOP` contains `niri`).
+On other compositors opt in with:
+
+```sh
+DESKFLOW_WAYLAND_BACKEND=wlr deskflow        # or: DESKFLOW_WAYLAND_BACKEND=wlr deskflow-core server
+```
+
+Set `DESKFLOW_WAYLAND_BACKEND=portal` to force the upstream portal backend. The variable
+only affects server mode; clients still use the `RemoteDesktop` portal.
+
+### How it works
+
+- One-pixel transparent `zwlr_layer_shell_v1` strips on the edges that have a linked
+  computer act as pointer barriers; crossing one switches to that client. The barrier
+  surface is 64 px deep with a 1 px input region, so there is room to place the cursor
+  back inside the screen on release.
+- While the cursor is on a client, `zwp_pointer_constraints_v1` locks the pointer,
+  `zwp_relative_pointer_v1` supplies relative motion, and the barrier surface switches to
+  exclusive keyboard focus (`zwp_keyboard_shortcuts_inhibit_v1` is used when available).
+  Motion seen between reaching the barrier and the lock becoming active is buffered and
+  flushed when the switch happens, so nothing is lost at the crossing.
+- Events for the local computer are injected with `zwlr_virtual_pointer_v1` and
+  `zwp_virtual_keyboard_v1`; key repeat is synthesized from `wl_keyboard.repeat_info`.
+- `zxdg_output_manager_v1` provides the logical output layout; barriers are rebuilt on
+  output hotplug and when the active sides change.
+- Clipboard sharing talks `ext_data_control_v1` directly on the Wayland connection: local
+  selections are read asynchronously into a cache and announced to the server as a
+  clipboard grab, and remote clipboard content is offered back as a new data-control
+  source. Text, HTML and PNG images are supported (PNG/BMP conversion reuses the
+  `PortalClipboard` helpers when libportal provides them); the primary selection
+  (middle-click) is not shared. All clipboard pipe I/O is non-blocking and polled by the
+  event loop, so copying or pasting cannot stall input forwarding.
+
+### Requirements
+
+- Compositor protocols: `zwlr_layer_shell_v1`, `zwp_pointer_constraints_v1`,
+  `zwp_relative_pointer_manager_v1`, `zwlr_virtual_pointer_manager_v1`,
+  `zwp_virtual_keyboard_manager_v1`, `zxdg_output_manager_v1`; optional
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` and `ext_data_control_manager_v1`
+  (niri, sway and Hyprland provide these). If a required protocol is missing the backend
+  logs which one and exits.
+- Build dependencies: `wayland-client` and `wayland-scanner`; the protocol XMLs are
+  vendored under `src/lib/platform/wayland/protocols`. Otherwise the build is the same as
+  upstream:
+
+  ```sh
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+  cmake --build build --target deskflow-core deskflow -j"$(nproc)"
+  ./build/bin/deskflow          # GUI; starts build/bin/deskflow-core
+  ```
+
+### Limitations
+
+- Global hotkeys are not available with this backend (`registerHotKey` is a no-op; the
+  ScrollLock "lock to computer" toggle only works while the cursor is on a client).
+- Primary selection (middle-click clipboard) is not synchronised.
+- Multi-output layouts use the bounding box of all outputs as the computer shape, and
+  barrier placement assumes edge-aligned outputs.
+- Server side only: a Wayland client still needs a `RemoteDesktop` portal backend.
+- The fork does not touch other upstream platforms or the portal/libei code path.
+
 ## Download
 
 [![Downloads: Stable Release](https://img.shields.io/github/downloads/deskflow/deskflow/latest/total?style=for-the-badge&logo=github&label=Download%20Stable)](https://github.com/deskflow/deskflow/releases/latest)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[![Downloads: Continuous Build](https://img.shields.io/github/downloads/deskflow/deskflow/continuous/total?style=for-the-badge&logo=github&label=Download%20Continuous)](https://github.com/deskflow/deskflow/releases/continuous)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[![Download From Flathub](https://img.shields.io/flathub/downloads/org.deskflow.deskflow?style=for-the-badge&logo=flathub&label=Download%20from%20flathub)](https://flathub.org/apps/org.deskflow.deskflow)

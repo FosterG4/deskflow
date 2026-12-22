@@ -1,5 +1,6 @@
-# Fork release: builds an Arch Linux package and a generic Linux tarball on
-# every v* tag (or on demand) and attaches them to a GitHub release.
+# Fork release: builds Linux (Arch package + staged /usr tarball) and Windows
+# (MSI + portable ZIP) packages on every v* tag (or on demand) and attaches
+# them to a GitHub release.
 name: Fork Release
 
 on:
@@ -14,6 +15,9 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CMAKE_CONFIGURE: "cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON"
 
 jobs:
   linux-release:
@@ -59,10 +63,73 @@ jobs:
           tar -C stage -czf "deskflow-${VERSION}-linux-x86_64.tar.gz" usr
           rm -rf stage
 
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: |
+            deskflow-*.pkg.tar.zst
+            deskflow-*.tar.gz
+
+  windows-release:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # Sets up the MSVC environment (vcvarsall) for the build shell.
+      - name: Setup VC++ environment
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: amd64
+          spectre: true
+
+      - name: Install dependencies
+        id: get-deps
+        uses: ./.github/actions/install-dependencies
+        with:
+          qt-version: 6.12
+          vcpkg-triplet: x64-windows-release
+
+      - name: Get version
+        uses: ./.github/actions/get-version
+
+      - name: Configure
+        run: ${{env.CMAKE_CONFIGURE}} -G Ninja ${{ steps.get-deps.outputs.vcpkg-cmake-config }} -DPACKAGE_VERSION_LABEL="${{env.DESKFLOW_PACKAGE_VERSION}}"
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release -j8 --target package
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-packages
+          path: build/deskflow[-_]*.*
+
+  release:
+    needs: [linux-release, windows-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Checksums and release notes
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          sha256sum deskflow-* > sha256sums.txt
+          cd dist
+          sha256sum deskflow-* Deskflow-* 2>/dev/null > sha256sums.txt || true
+          cd ..
           cat > release-notes.md <<EOF
           Deskflow **${VERSION}** — fork release of [FosterG4/deskflow](https://github.com/FosterG4/deskflow), based on upstream Deskflow 1.27.0.
 
@@ -78,6 +145,7 @@ jobs:
 
           - \`deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` — Arch Linux package (also installs on CachyOS): \`sudo pacman -U deskflow-${VERSION}-arch-x86_64.pkg.tar.zst\` (replaces the distro \`deskflow\` package).
           - \`deskflow-${VERSION}-linux-x86_64.tar.gz\` — staged \`/usr\` tree (\`deskflow\`, \`deskflow-core\`, desktop file, icons, docs, translations) for other Linux distributions with Qt 6.7+, libei 1.3+, libportal 0.9.1+, xkbcommon and wayland-client; extract with \`sudo tar -C / -xzf deskflow-${VERSION}-linux-x86_64.tar.gz\`.
+          - \`Deskflow-${VERSION}-win-x64.msi\` / \`Deskflow-${VERSION}-win-x64-portable.zip\` — Windows installer / portable build. The Windows client needs no fork-specific code; it is protocol-compatible with the stock 1.27.0 client.
           - \`sha256sums.txt\`
 
           ### Notes
@@ -96,5 +164,6 @@ jobs:
           make_latest: true
           prerelease: false
           files: |
-            deskflow-*
-            sha256sums.txt
+            dist/deskflow-*
+            dist/Deskflow-*
+            dist/sha256sums.txt

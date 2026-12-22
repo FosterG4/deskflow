@@ -175,6 +175,31 @@ struct WlrComputer::Impl
   bool initialized = false;
   std::unique_ptr<deskflow::EiClipboard> clipboardCache;
   size_t maximumClipboardSize = std::numeric_limits<size_t>::max();
+  struct ClipboardReadRequest
+  {
+    std::string mime;
+    IClipboard::Format format = IClipboard::Format::Text;
+  };
+  struct ClipboardReadJob
+  {
+    std::vector<ClipboardReadRequest> pending;
+    std::vector<std::pair<IClipboard::Format, std::string>> results;
+    QByteArray current;
+    std::string currentMime;
+    IClipboard::Format currentFormat = IClipboard::Format::Text;
+    int fd = -1;
+    size_t limit = 0;
+  };
+  struct ClipboardWriteJob
+  {
+    int fd = -1;
+    std::string mime;
+    QByteArray bytes;
+    qsizetype written = 0;
+  };
+  ClipboardReadJob clipRead;
+  std::vector<std::unique_ptr<ClipboardWriteJob>> clipWrites;
+  deskflow::WlrEventQueueBuffer *queueBuffer = nullptr;
 
   zwlr_virtual_pointer_v1 *virtualPointer = nullptr;
   zwp_virtual_keyboard_v1 *virtualKeyboard = nullptr;
@@ -210,6 +235,8 @@ struct WlrComputer::Impl
   std::bitset<NumButtonIDs> buttons;
   double bufferDX = 0;
   double bufferDY = 0;
+  double preCaptureDX = 0;
+  double preCaptureDY = 0;
 
   // scroll accumulation
   double frameValue120X = 0;
@@ -251,6 +278,7 @@ struct WlrComputer::Impl
   void sendVirtualKeymap();
   void sendVirtualModifiers();
 
+  void setQueueBuffer(deskflow::WlrEventQueueBuffer *buffer);
   void finishInit();
   void ensureDataControlDevice();
   void destroyDataControl();
@@ -260,8 +288,13 @@ struct WlrComputer::Impl
   void onDataControlFinished();
   void onSourceSend(const char *mime, int32_t fd);
   void onSourceCancelled(ext_data_control_source_v1 *source);
-  void processSelection();
-  QByteArray readOfferBytes(const DataOffer *offer, const std::string &mime, size_t maxBytes) const;
+  void updateClipboardPollFds();
+  void cancelClipboardRead();
+  void startClipboardRead();
+  void startNextClipboardRead();
+  void onClipboardReadReady();
+  void writeClipboardJob(ClipboardWriteJob *job);
+  void onClipboardWriteReady(ClipboardWriteJob *job);
   QByteArray encodeSelection(const std::string &mime) const;
   bool setLocalClipboard(const IClipboard *clipboard);
   bool getLocalClipboard(IClipboard *clipboard) const;
@@ -277,6 +310,8 @@ struct WlrComputer::Impl
   void setInputRegion(wl_surface *surface, const Strip *strip);
   bool attachBarrierBuffer(Barrier *barrier);
 
+  void ensureRelativePointer();
+  void flushSecondaryMotion();
   void beginCapture();
   void endCapture(int32_t targetX, int32_t targetY);
   void releasePointerLock();
@@ -743,6 +778,7 @@ void WlrComputer::Impl::initWayland()
     throw std::runtime_error("wayland wlr backend: compositor is missing required protocols: " + list);
   }
 
+  ensureRelativePointer();
   updateLayout();
   ensureVirtualDevices();
 
@@ -763,10 +799,6 @@ void WlrComputer::Impl::destroyWayland()
   if (virtualPointer) {
     zwlr_virtual_pointer_v1_destroy(virtualPointer);
     virtualPointer = nullptr;
-  }
-  if (relativePointer) {
-    zwp_relative_pointer_v1_destroy(relativePointer);
-    relativePointer = nullptr;
   }
   if (shortcutInhibitor) {
     zwp_keyboard_shortcuts_inhibitor_v1_destroy(shortcutInhibitor);
@@ -895,6 +927,7 @@ void WlrComputer::Impl::onRegistryGlobal(std::uint32_t name, const char *interfa
   } else if (iface == zwp_relative_pointer_manager_v1_interface.name) {
     relativePointerManager =
         static_cast<zwp_relative_pointer_manager_v1 *>(bind(&zwp_relative_pointer_manager_v1_interface, 1));
+    ensureRelativePointer();
   } else if (iface == zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) {
     shortcutInhibitManager = static_cast<zwp_keyboard_shortcuts_inhibit_manager_v1 *>(
         bind(&zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1)
@@ -974,6 +1007,7 @@ void WlrComputer::Impl::onSeatCapabilities(std::uint32_t caps)
   if (hasPointer && !pointer) {
     pointer = wl_seat_get_pointer(seat);
     wl_pointer_add_listener(pointer, &pointerListener, this);
+    ensureRelativePointer();
   } else if (!hasPointer && pointer) {
     if (captured) {
       LOG_WARN("wayland wlr backend: pointer capability lost while capturing input");
@@ -1086,6 +1120,221 @@ void WlrComputer::Impl::sendVirtualModifiers()
 // clipboard (ext-data-control-v1)
 // ---------------------------------------------------------------------------
 
+void WlrComputer::Impl::setQueueBuffer(deskflow::WlrEventQueueBuffer *buffer)
+{
+  queueBuffer = buffer;
+}
+
+void WlrComputer::Impl::updateClipboardPollFds()
+{
+  if (!queueBuffer) {
+    return;
+  }
+  std::vector<deskflow::WlrEventQueueBuffer::PollFd> fds;
+  if (clipRead.fd >= 0) {
+    fds.push_back({clipRead.fd, POLLIN, [this](short) { onClipboardReadReady(); }});
+  }
+  for (auto &job : clipWrites) {
+    if (job->fd >= 0) {
+      ClipboardWriteJob *raw = job.get();
+      fds.push_back({job->fd, POLLOUT, [this, raw](short) { onClipboardWriteReady(raw); }});
+    }
+  }
+  queueBuffer->setExtraFds(std::move(fds));
+}
+
+void WlrComputer::Impl::cancelClipboardRead()
+{
+  if (clipRead.fd >= 0) {
+    close(clipRead.fd);
+    clipRead.fd = -1;
+  }
+  clipRead.pending.clear();
+  clipRead.results.clear();
+  clipRead.current.clear();
+  updateClipboardPollFds();
+}
+
+void WlrComputer::Impl::startClipboardRead()
+{
+  cancelClipboardRead();
+  if (ownSelection || !selectionOffer || !clipboardCache) {
+    return;
+  }
+  const auto &available = selectionOffer->mimes;
+  if (available.empty()) {
+    return;
+  }
+  struct MimeFormat
+  {
+    const char *mime;
+    IClipboard::Format format;
+  };
+  // Richer formats first; later entries only fill formats not read yet.
+  static constexpr MimeFormat kMimes[] = {
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+      {"image/png", IClipboard::Format::Bitmap},
+#endif
+      {"text/html", IClipboard::Format::HTML},   {"text/plain;charset=utf-8", IClipboard::Format::Text},
+      {"text/plain", IClipboard::Format::Text},  {"UTF8_STRING", IClipboard::Format::Text},
+  };
+  for (const auto &entry : kMimes) {
+    const bool queued = std::any_of(clipRead.pending.begin(), clipRead.pending.end(), [&](const auto &request) {
+      return request.format == entry.format;
+    });
+    if (queued || std::find(available.begin(), available.end(), entry.mime) == available.end()) {
+      continue;
+    }
+    clipRead.pending.push_back({entry.mime, entry.format});
+  }
+  if (clipRead.pending.empty()) {
+    return;
+  }
+  const size_t maxBytes = maximumClipboardSize > (std::numeric_limits<size_t>::max() / 1024)
+                              ? std::numeric_limits<size_t>::max()
+                              : maximumClipboardSize * 1024;
+  clipRead.limit = std::min<size_t>(maxBytes, static_cast<size_t>(std::numeric_limits<int>::max()));
+  startNextClipboardRead();
+}
+
+void WlrComputer::Impl::startNextClipboardRead()
+{
+  if (clipRead.pending.empty()) {
+    updateClipboardPollFds();
+    if (clipRead.results.empty()) {
+      LOG_DEBUG("clipboard: data-control selection produced no supported data");
+      return;
+    }
+    clipboardCache->open(0);
+    clipboardCache->empty();
+    for (const auto &[format, data] : clipRead.results) {
+      clipboardCache->add(format, data);
+    }
+    clipboardCache->close();
+    LOG_DEBUG("clipboard: read local selection, %zu format(s)", clipRead.results.size());
+    clipRead.results.clear();
+    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+    return;
+  }
+  if (!selectionOffer || !selectionOffer->proxy) {
+    cancelClipboardRead();
+    return;
+  }
+  const auto request = clipRead.pending.front();
+  clipRead.pending.erase(clipRead.pending.begin());
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+    LOG_WARN("clipboard: failed to create pipe: %s", strerror(errno));
+    cancelClipboardRead();
+    return;
+  }
+  ext_data_control_offer_v1_receive(selectionOffer->proxy, request.mime.c_str(), fds[1]);
+  wl_display_flush(display);
+  close(fds[1]);
+  clipRead.fd = fds[0];
+  clipRead.current.clear();
+  clipRead.currentMime = request.mime;
+  clipRead.currentFormat = request.format;
+  updateClipboardPollFds();
+}
+
+void WlrComputer::Impl::onClipboardReadReady()
+{
+  if (clipRead.fd < 0) {
+    return;
+  }
+  char buf[65536];
+  bool done = false;
+  for (;;) {
+    const size_t size = static_cast<size_t>(clipRead.current.size());
+    if (size >= clipRead.limit) {
+      done = true;
+      break;
+    }
+    const auto want = std::min<size_t>(sizeof(buf), clipRead.limit - size);
+    const ssize_t n = read(clipRead.fd, buf, want);
+    if (n > 0) {
+      clipRead.current.append(buf, static_cast<qsizetype>(n));
+      continue;
+    }
+    if (n == 0) {
+      done = true;
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      break;
+    }
+    done = true;
+    break;
+  }
+  if (!done) {
+    return;
+  }
+
+  close(clipRead.fd);
+  clipRead.fd = -1;
+  QByteArray bytes = clipRead.current;
+  clipRead.current.clear();
+  if (!bytes.isEmpty()) {
+    if (clipRead.currentFormat != IClipboard::Format::Bitmap) {
+      while (bytes.endsWith('\0')) {
+        bytes.chop(1);
+      }
+      bytes.replace("\r\n", "\n");
+    }
+    QByteArray data;
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+    data = deskflow::PortalClipboard::decodeFormat(clipRead.currentFormat, bytes);
+#else
+    data = clipRead.currentFormat == IClipboard::Format::Bitmap ? QByteArray() : bytes;
+#endif
+    if (!data.isEmpty()) {
+      clipRead.results.emplace_back(
+          clipRead.currentFormat, std::string(data.constData(), static_cast<size_t>(data.size()))
+      );
+    }
+  }
+  startNextClipboardRead();
+}
+
+void WlrComputer::Impl::writeClipboardJob(ClipboardWriteJob *job)
+{
+  while (job->written < job->bytes.size()) {
+    const ssize_t n =
+        write(job->fd, job->bytes.constData() + job->written, static_cast<size_t>(job->bytes.size() - job->written));
+    if (n > 0) {
+      job->written += n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return;
+    }
+    LOG_WARN("clipboard: write failed: %s", strerror(errno));
+    break;
+  }
+  if (job->fd >= 0) {
+    close(job->fd);
+    job->fd = -1;
+  }
+  LOG_DEBUG("clipboard: served %s (%lld bytes)", job->mime.c_str(), static_cast<long long>(job->written));
+  clipWrites.erase(
+      std::remove_if(clipWrites.begin(), clipWrites.end(), [job](const auto &entry) { return entry.get() == job; }),
+      clipWrites.end()
+  );
+}
+
+void WlrComputer::Impl::onClipboardWriteReady(ClipboardWriteJob *job)
+{
+  writeClipboardJob(job);
+  updateClipboardPollFds();
+}
+
 void WlrComputer::Impl::finishInit()
 {
   initialized = true;
@@ -1115,6 +1364,15 @@ void WlrComputer::Impl::ensureDataControlDevice()
 
 void WlrComputer::Impl::destroyDataControl()
 {
+  cancelClipboardRead();
+  for (auto &job : clipWrites) {
+    if (job->fd >= 0) {
+      close(job->fd);
+      job->fd = -1;
+    }
+  }
+  clipWrites.clear();
+  updateClipboardPollFds();
   if (dataSource) {
     ext_data_control_source_v1_destroy(dataSource);
     dataSource = nullptr;
@@ -1149,6 +1407,7 @@ void WlrComputer::Impl::onDataOffer(ext_data_control_offer_v1 *offer)
 
 void WlrComputer::Impl::onSelection(ext_data_control_offer_v1 *offer)
 {
+  cancelClipboardRead();
   if (selectionOffer) {
     ext_data_control_offer_v1_destroy(selectionOffer->proxy);
     selectionOffer.reset();
@@ -1166,7 +1425,7 @@ void WlrComputer::Impl::onSelection(ext_data_control_offer_v1 *offer)
   // offer or a foreign one announced before the source got cancelled; in the
   // latter case onSourceCancelled() processes it.
   if (initialized && !ownSelection) {
-    processSelection();
+    startClipboardRead();
   }
 }
 
@@ -1187,6 +1446,14 @@ void WlrComputer::Impl::onPrimarySelection(ext_data_control_offer_v1 *offer)
 void WlrComputer::Impl::onDataControlFinished()
 {
   LOG_WARN("wayland wlr backend: data-control device finished, clipboard sharing stopped");
+  cancelClipboardRead();
+  for (auto &job : clipWrites) {
+    if (job->fd >= 0) {
+      close(job->fd);
+      job->fd = -1;
+    }
+  }
+  clipWrites.clear();
   if (dataControlDevice) {
     ext_data_control_device_v1_destroy(dataControlDevice);
     dataControlDevice = nullptr;
@@ -1196,39 +1463,6 @@ void WlrComputer::Impl::onDataControlFinished()
     dataSource = nullptr;
   }
   ownSelection = false;
-}
-
-QByteArray WlrComputer::Impl::readOfferBytes(const DataOffer *offer, const std::string &mime, size_t maxBytes) const
-{
-  QByteArray out;
-  if (!offer || !offer->proxy) {
-    return out;
-  }
-  int fds[2];
-  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
-    LOG_WARN("clipboard: failed to create pipe: %s", strerror(errno));
-    return out;
-  }
-  ext_data_control_offer_v1_receive(offer->proxy, mime.c_str(), fds[1]);
-  wl_display_flush(display);
-  close(fds[1]);
-
-  const qsizetype limit = static_cast<qsizetype>(std::min<size_t>(maxBytes, std::numeric_limits<int>::max()));
-  char buf[65536];
-  while (out.size() < limit) {
-    struct pollfd pfd = {fds[0], POLLIN, 0};
-    if (poll(&pfd, 1, 250) <= 0) {
-      break;
-    }
-    const auto want = std::min<size_t>(sizeof(buf), static_cast<size_t>(limit - out.size()));
-    const ssize_t n = read(fds[0], buf, want);
-    if (n <= 0) {
-      break;
-    }
-    out.append(buf, static_cast<qsizetype>(n));
-  }
-  close(fds[0]);
-  return out;
 }
 
 QByteArray WlrComputer::Impl::encodeSelection(const std::string &mime) const
@@ -1259,96 +1493,27 @@ QByteArray WlrComputer::Impl::encodeSelection(const std::string &mime) const
 #endif
 }
 
-void WlrComputer::Impl::processSelection()
-{
-  if (ownSelection || !selectionOffer || !clipboardCache) {
-    return;
-  }
-  struct MimeFormat
-  {
-    const char *mime;
-    IClipboard::Format format;
-  };
-  // Richer formats first; later entries only fill formats not read yet.
-  static constexpr MimeFormat kMimes[] = {
-#ifdef HAVE_LIBPORTAL_CLIPBOARD
-      {"image/png", IClipboard::Format::Bitmap},
-#endif
-      {"text/html", IClipboard::Format::HTML},   {"text/plain;charset=utf-8", IClipboard::Format::Text},
-      {"text/plain", IClipboard::Format::Text},  {"UTF8_STRING", IClipboard::Format::Text},
-  };
-
-  const auto &available = selectionOffer->mimes;
-  if (available.empty()) {
-    return;
-  }
-  const size_t maxBytes = maximumClipboardSize > (std::numeric_limits<size_t>::max() / 1024)
-                              ? std::numeric_limits<size_t>::max()
-                              : maximumClipboardSize * 1024;
-
-  std::vector<std::pair<IClipboard::Format, std::string>> reads;
-  for (const auto &entry : kMimes) {
-    const bool already =
-        std::any_of(reads.begin(), reads.end(), [&](const auto &read) { return read.first == entry.format; });
-    if (already || std::find(available.begin(), available.end(), entry.mime) == available.end()) {
-      continue;
-    }
-    QByteArray bytes = readOfferBytes(selectionOffer.get(), entry.mime, maxBytes);
-    if (bytes.isEmpty()) {
-      continue;
-    }
-    if (entry.format != IClipboard::Format::Bitmap) {
-      while (bytes.endsWith('\0')) {
-        bytes.chop(1);
-      }
-      bytes.replace("\r\n", "\n");
-    }
-    QByteArray data;
-#ifdef HAVE_LIBPORTAL_CLIPBOARD
-    data = deskflow::PortalClipboard::decodeFormat(entry.format, bytes);
-#else
-    data = entry.format == IClipboard::Format::Bitmap ? QByteArray() : bytes;
-#endif
-    if (data.isEmpty()) {
-      continue;
-    }
-    reads.emplace_back(entry.format, std::string(data.constData(), static_cast<size_t>(data.size())));
-  }
-
-  if (reads.empty()) {
-    LOG_DEBUG("clipboard: data-control selection produced no supported data");
-    return;
-  }
-
-  clipboardCache->open(0);
-  clipboardCache->empty();
-  for (const auto &[format, data] : reads) {
-    clipboardCache->add(format, data);
-  }
-  clipboardCache->close();
-  LOG_DEBUG("clipboard: read local selection, %zu format(s)", reads.size());
-  sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-}
-
 void WlrComputer::Impl::onSourceSend(const char *mime, int32_t fd)
 {
   const QByteArray bytes = encodeSelection(mime ? mime : "");
-  qsizetype written = 0;
-  while (written < bytes.size()) {
-    struct pollfd pfd = {fd, POLLOUT, 0};
-    if (poll(&pfd, 1, 250) <= 0) {
-      LOG_WARN("clipboard: timed out writing the selection");
-      break;
-    }
-    const ssize_t n = write(fd, bytes.constData() + written, static_cast<size_t>(bytes.size() - written));
-    if (n <= 0) {
-      LOG_WARN("clipboard: write failed: %s", strerror(errno));
-      break;
-    }
-    written += n;
+  if (bytes.isEmpty()) {
+    close(fd);
+    LOG_DEBUG("clipboard: served %s (0 bytes)", mime ? mime : "?");
+    return;
   }
-  close(fd);
-  LOG_DEBUG("clipboard: served %s (%lld bytes)", mime ? mime : "?", static_cast<long long>(written));
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) {
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  }
+  auto job = std::make_unique<ClipboardWriteJob>();
+  job->fd = fd;
+  job->mime = mime ? mime : "";
+  job->bytes = bytes;
+  job->written = 0;
+  ClipboardWriteJob *raw = job.get();
+  clipWrites.push_back(std::move(job));
+  writeClipboardJob(raw);
+  updateClipboardPollFds();
 }
 
 void WlrComputer::Impl::onSourceCancelled(ext_data_control_source_v1 *source)
@@ -1360,7 +1525,7 @@ void WlrComputer::Impl::onSourceCancelled(ext_data_control_source_v1 *source)
     // A foreign selection may already have been announced while our source
     // was still current; process it now.
     if (initialized) {
-      processSelection();
+      startClipboardRead();
     }
   }
 }
@@ -1969,10 +2134,7 @@ void WlrComputer::Impl::beginCapture()
       );
       zwp_locked_pointer_v1_add_listener(lockedPointer, &lockedPointerListener, this);
     }
-    if (relativePointerManager) {
-      relativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer(relativePointerManager, pointer);
-      zwp_relative_pointer_v1_add_listener(relativePointer, &relativePointerListener, this);
-    }
+    ensureRelativePointer();
     if (lastEnterSerial != 0) {
       // A locked pointer still draws a cursor; hide it while the remote
       // computer owns the input.
@@ -2003,6 +2165,13 @@ void WlrComputer::Impl::beginCapture()
   lastPressed = kKeyNone;
   stopRepeat();
   keyState->clearStaleModifiers();
+
+  // Forward the motion seen since the pointer reached the barrier; it was
+  // captured before the lock was active so it would otherwise be lost.
+  bufferDX += preCaptureDX;
+  bufferDY += preCaptureDY;
+  preCaptureDX = preCaptureDY = 0;
+  flushSecondaryMotion();
 }
 
 void WlrComputer::Impl::releasePointerLock()
@@ -2056,6 +2225,7 @@ void WlrComputer::Impl::endCapture(int32_t targetX, int32_t targetY)
   captureBarrier = nullptr;
   pointerOnBarrier = false;
   hoverBarrier = nullptr;
+  preCaptureDX = preCaptureDY = 0;
   buttons.reset();
   keyState->clearStaleModifiers();
 
@@ -2079,6 +2249,7 @@ void WlrComputer::Impl::onPointerEnter(wl_surface *surface, double sx, double sy
   pointerOnBarrier = true;
   pointerSurfaceX = sx;
   pointerSurfaceY = sy;
+  preCaptureDX = preCaptureDY = 0;
   LOG_DEBUG("pointer entered %s barrier at %.1f,%.1f", edgeName(hoverBarrier->edge), sx, sy);
   if (!captured) {
     int32_t gx = 0;
@@ -2100,6 +2271,7 @@ void WlrComputer::Impl::onPointerLeave(wl_surface *surface)
   if (!captured) {
     hoverBarrier = nullptr;
     pointerOnBarrier = false;
+    preCaptureDX = preCaptureDY = 0;
   }
 }
 
@@ -2207,16 +2379,18 @@ void WlrComputer::Impl::onPointerFrame()
   }
 }
 
-void WlrComputer::Impl::onRelativeMotion(double dx, double dy)
+void WlrComputer::Impl::ensureRelativePointer()
 {
-  if (!captured) {
+  if (relativePointer || !relativePointerManager || !pointer) {
     return;
   }
-  if (!std::isfinite(dx) || !std::isfinite(dy)) {
-    return;
-  }
-  bufferDX += dx;
-  bufferDY += dy;
+  relativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer(relativePointerManager, pointer);
+  zwp_relative_pointer_v1_add_listener(relativePointer, &relativePointerListener, this);
+  wl_display_flush(display);
+}
+
+void WlrComputer::Impl::flushSecondaryMotion()
+{
   const auto pixelDX = static_cast<int32_t>(std::trunc(bufferDX));
   const auto pixelDY = static_cast<int32_t>(std::trunc(bufferDY));
   if (pixelDX != 0 || pixelDY != 0) {
@@ -2224,6 +2398,25 @@ void WlrComputer::Impl::onRelativeMotion(double dx, double dy)
     bufferDY -= pixelDY;
     sendEvent(EventTypes::PrimaryComputerMotionOnSecondary, IPrimaryComputer::MotionInfo::alloc(pixelDX, pixelDY));
   }
+}
+
+void WlrComputer::Impl::onRelativeMotion(double dx, double dy)
+{
+  if (!std::isfinite(dx) || !std::isfinite(dy)) {
+    return;
+  }
+  if (!captured) {
+    // Buffer motion while the pointer is on a barrier so nothing is lost if
+    // the server decides to switch to a client.
+    if (pointerOnBarrier) {
+      preCaptureDX += dx;
+      preCaptureDY += dy;
+    }
+    return;
+  }
+  bufferDX += dx;
+  bufferDY += dy;
+  flushSecondaryMotion();
 }
 
 void WlrComputer::Impl::onLocked()
@@ -2431,7 +2624,9 @@ WlrComputer::WlrComputer(bool isPrimary, IEventQueue *eventQueue) : PlatformComp
     LOG_WARN("wayland wlr backend: WAYLAND_DISPLAY is not set");
   }
   m_impl = std::make_unique<Impl>(this, eventQueue);
-  m_events->adoptBuffer(new deskflow::WlrEventQueueBuffer(m_impl->display, m_events));
+  auto *queueBuffer = new deskflow::WlrEventQueueBuffer(m_impl->display, m_events);
+  m_events->adoptBuffer(queueBuffer);
+  m_impl->setQueueBuffer(queueBuffer);
   m_events->addHandler(EventTypes::System, m_events->getSystemTarget(), [this](const Event &) {
     m_impl->handleSystemEvent();
   });
@@ -2440,6 +2635,7 @@ WlrComputer::WlrComputer(bool isPrimary, IEventQueue *eventQueue) : PlatformComp
 
 WlrComputer::~WlrComputer()
 {
+  m_impl->setQueueBuffer(nullptr);
   m_events->adoptBuffer(nullptr);
   m_events->removeHandler(EventTypes::System, m_events->getSystemTarget());
   m_impl.reset();
